@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { Op } from 'sequelize'
+
+process.env.DATABASE_URL ||= 'postgres://test:test@localhost:5432/nurishbox_test'
+
+const { default: Order } = await import('../../../src/models/order.js')
+const { default: OrderItem } = await import('../../../src/models/orderItem.js')
+const service = await import('../../../src/kitchenModule/kitchenOrders/service/order.service.js')
+const { default: router } = await import('../../../src/kitchenModule/kitchenOrders/route/order.route.js')
+
+test('kitchen order routes require kitchen authentication', () => {
+  for (const [method, path] of [['get', '/'], ['get', '/all'], ['get', '/:id'], ['patch', '/:id/status'], ['patch', '/:id/cancel']]) {
+    const route = router.stack.find(layer => layer.route?.path === path && layer.route.methods[method])?.route
+    assert.ok(route)
+    assert.equal(route.stack.length, 2)
+  }
+})
+
+test('live order list is scoped to kitchen and paginated oldest first', async t => {
+  t.mock.method(Order, 'findAndCountAll', async query => {
+    assert.equal(query.where.kitchenId, 'kitchen-1')
+    assert.deepEqual(query.where.status[Op.in], ['PLACED', 'CONFIRMED'])
+    assert.equal(query.limit, 5)
+    assert.equal(query.offset, 5)
+    assert.deepEqual(query.order, [['createdAt', 'ASC']])
+    return { count: 11, rows: [{ id: 'order-1' }] }
+  })
+  const result = await service.getKitchenOrdersService('kitchen-1', { status: 'PLACED,CONFIRMED', page: 2, limit: 5 })
+  assert.equal(result.pagination.totalPages, 3)
+})
+
+test('order detail denies a different kitchen', async t => {
+  t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1', kitchenId: 'other-kitchen' }))
+  await assert.rejects(service.getKitchenOrderDetailService('kitchen-1', 'order-1'), { statusCode: 403 })
+})
+
+test('order detail returns an owned order and reports a missing one', async t => {
+  const find = t.mock.method(Order, 'findByPk', async () => null)
+  await assert.rejects(service.getKitchenOrderDetailService('kitchen-1', 'order-1'), { statusCode: 404 })
+  find.mock.restore()
+  const row = { id: 'order-1', kitchenId: 'kitchen-1' }
+  t.mock.method(Order, 'findByPk', async () => row)
+  assert.equal(await service.getKitchenOrderDetailService('kitchen-1', 'order-1'), row)
+})
+
+test('status transitions follow the kitchen flow and set a timestamp', async t => {
+  const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'CONFIRMED',
+    async update(values) { Object.assign(this, values) } }
+  t.mock.method(Order, 'findByPk', async () => row)
+  await assert.rejects(service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'DELIVERED'), { statusCode: 400 })
+  const result = await service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'PREPARING')
+  assert.equal(result.status, 'PREPARING')
+  assert.ok(row.preparingAt instanceof Date)
+})
+
+for (const [from, to, timestamp] of [
+  ['PLACED', 'CONFIRMED', 'confirmedAt'],
+  ['CONFIRMED', 'PREPARING', 'preparingAt'],
+  ['PREPARING', 'PREPARED', 'preparedAt'],
+  ['PREPARED', 'OUT_FOR_DELIVERY', 'outForDeliveryAt'],
+  ['OUT_FOR_DELIVERY', 'DELIVERED', 'deliveredAt'],
+]) {
+  test(`${from} advances only to ${to}`, async t => {
+    const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: from,
+      async update(values) { Object.assign(this, values) } }
+    t.mock.method(Order, 'findByPk', async () => row)
+    const result = await service.updateKitchenOrderStatusService('kitchen-1', 'order-1', to)
+    assert.equal(result.status, to)
+    assert.ok(row[timestamp] instanceof Date)
+  })
+}
+
+test('status updates reject missing, foreign, terminal, and skipped orders', async t => {
+  const find = t.mock.method(Order, 'findByPk', async () => null)
+  await assert.rejects(service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'CONFIRMED'), { statusCode: 404 })
+  find.mock.restore()
+  t.mock.method(Order, 'findByPk', async () => ({ kitchenId: 'other', status: 'PLACED' }))
+  await assert.rejects(service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'CONFIRMED'), { statusCode: 403 })
+  Order.findByPk.mock.restore()
+  t.mock.method(Order, 'findByPk', async () => ({ kitchenId: 'kitchen-1', status: 'DELIVERED' }))
+  await assert.rejects(service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'CONFIRMED'), { statusCode: 400 })
+})
+
+test('cancellation rejects invalid reasons and delivered orders', async t => {
+  const find = t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1', kitchenId: 'kitchen-1', status: 'DELIVERED' }))
+  await assert.rejects(service.cancelKitchenOrderService('kitchen-1', 'order-1', 'BAD_REASON'), { statusCode: 400 })
+  assert.equal(find.mock.callCount(), 0)
+  await assert.rejects(service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OUT_OF_STOCK'), { statusCode: 400 })
+})
+
+test('cancellation is disallowed once an order is out for delivery', async t => {
+  t.mock.method(Order, 'findByPk', async () => ({ kitchenId: 'kitchen-1', status: 'OUT_FOR_DELIVERY' }))
+  await assert.rejects(service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OUT_OF_STOCK'), { statusCode: 400 })
+})
+
+test('cancellation requires ownership and a known order', async t => {
+  const find = t.mock.method(Order, 'findByPk', async () => null)
+  await assert.rejects(service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OTHER'), { statusCode: 404 })
+  find.mock.restore()
+  t.mock.method(Order, 'findByPk', async () => ({ kitchenId: 'other', status: 'PLACED' }))
+  await assert.rejects(service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OTHER'), { statusCode: 403 })
+})
+
+test('cancellation records reason and kitchen actor', async t => {
+  const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PREPARING',
+    async update(values) { Object.assign(this, values) } }
+  t.mock.method(Order, 'findByPk', async () => row)
+  const result = await service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OUT_OF_STOCK')
+  assert.equal(result.status, 'CANCELLED')
+  assert.equal(row.cancelledBy, 'KITCHEN')
+  assert.equal(result.cancellationReason, 'OUT_OF_STOCK')
+})
+
+test('all-orders search constructs filters and attaches items without breaking pagination', async t => {
+  t.mock.method(Order, 'findAndCountAll', async query => {
+    assert.equal(query.where.kitchenId, 'kitchen-1')
+    assert.equal(query.where[Op.or].length, 3)
+    assert.equal(query.limit, 5)
+    assert.equal(query.offset, 5)
+    assert.equal(query.include.some(entry => entry.as === 'items'), false)
+    return { count: 6, rows: [{ id: 'order-1', orderNumber: 'NB-1', status: 'DELIVERED', user: { name: 'Asha' }, payment: { method: 'COD' }, address: {} }] }
+  })
+  t.mock.method(OrderItem, 'findAll', async query => {
+    assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
+    return [{ orderId: 'order-1', quantity: 2, productName: 'Bowl' }]
+  })
+  const result = await service.getAllKitchenOrdersService('kitchen-1', { search: 'Asha', page: 2, limit: 5 })
+  assert.equal(result.orders[0].itemsSummary, '2x Bowl')
+  assert.equal(result.pagination.totalPages, 2)
+})
+
+test('all-orders filters status, payment, dates, and sort without loading items for an empty page', async t => {
+  t.mock.method(Order, 'findAndCountAll', async query => {
+    assert.deepEqual(query.where.status[Op.in], ['PLACED', 'CONFIRMED'])
+    assert.ok(query.where.createdAt[Op.gte] instanceof Date)
+    assert.ok(query.where.createdAt[Op.lte] instanceof Date)
+    assert.equal(query.include.find(entry => entry.as === 'payment').where.method, 'COD')
+    assert.deepEqual(query.order, [['orderNumber', 'DESC']])
+    return { rows: [], count: 0 }
+  })
+  const itemFind = t.mock.method(OrderItem, 'findAll', async () => { throw new Error('unexpected item query') })
+  const result = await service.getAllKitchenOrdersService('kitchen-1', {
+    status: 'PLACED,CONFIRMED', paymentMethod: 'COD', startDate: '2026-01-01', endDate: '2026-01-31', sortBy: 'orderNumber', sortDir: 'desc',
+  })
+  assert.deepEqual(result.orders, [])
+  assert.equal(itemFind.mock.callCount(), 0)
+})
+
+test('all-orders can sort by customer name', async t => {
+  t.mock.method(Order, 'findAndCountAll', async query => {
+    assert.equal(query.order[0][0].as, 'user')
+    assert.equal(query.order[0][1], 'name')
+    assert.equal(query.order[0][2], 'DESC')
+    return { rows: [], count: 0 }
+  })
+  await service.getAllKitchenOrdersService('kitchen-1', { sortBy: 'customerName', sortDir: 'desc' })
+})

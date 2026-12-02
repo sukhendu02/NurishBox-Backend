@@ -12,7 +12,7 @@ import Cart from "../../../models/cart.js"
 import CouponRedemption from "../../../models/couponRedemption.js"
 // function for fetch full order
 export const fetchFullOrder=(orderId)=>{
-    Order.findByPk(orderId,{
+    return Order.findByPk(orderId,{
         include:[
             {
             model:OrderItem,
@@ -63,7 +63,7 @@ export const createPaymentOrderService = async(userId,orderId)=>{
             amount: parseFloat(order.totalAmt),
             currency:'INR',
             keyId:process.env.RAZORPAY_KEY_ID,
-            order:await fetchFullOrder(orderID),
+            order:await fetchFullOrder(orderId),
         }
     }
     const rzpOrder = await razorpay.orders.create({
@@ -96,6 +96,10 @@ export const verifyPaymentService = async(userId,{orderId, razorpayOrderId,razor
 
     })
     if(!order) throw NotFoundError('Order');
+
+    if(!order.payment || order.payment.razorpayOrderId !== razorpayOrderId){
+        throw BadRequestError('Razorpay order does not match this payment');
+    }
 
     if(order.payment?.status ==='PAID'){
         return fetchFullOrder(orderId);
@@ -139,7 +143,7 @@ export const verifyPaymentService = async(userId,{orderId, razorpayOrderId,razor
                 userId,
                 orderId,
                 discountAmount:order.couponDiscountAmount,
-                staus:'ACTIVE',
+                status:'ACTIVE',
             },{transaction:t})
         }
         await Cart.update({appliedCouponId:null},{where:{userId},transaction:t})
@@ -148,7 +152,7 @@ export const verifyPaymentService = async(userId,{orderId, razorpayOrderId,razor
     const getCart = await Cart.findOne({
         where:{userId},transaction:t
     })
-await CartItem.destroy({
+    if(getCart) await CartItem.destroy({
       where:       { cartId:getCart.id },
       transaction: t,
     })
@@ -176,7 +180,7 @@ export const handleWebhookService = async(rawBody,signature)=>{
         const rzpOrderId = entity.order_id
         const rzpPaymentId = entity.id
         
-        const payment = await Payment.findeOne({
+        const payment = await Payment.findOne({
             where:{razorpayOrderId:rzpOrderId}
         })
         if(!payment){

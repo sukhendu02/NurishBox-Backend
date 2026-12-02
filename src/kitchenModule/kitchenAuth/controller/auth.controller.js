@@ -1,7 +1,7 @@
 import { BadRequestError } from "../../../middleware/ErrorHandler.js"
 import KitchenUser from "../../../models/kitchenUser.js"
 
-import { kitchenLoginService, kitchenRefreshService,kitchenLogoutService ,getKitchenProfileService} from "../service/auth.service.js"
+import { kitchenLoginService, kitchenRefreshService,kitchenLogoutService,kitchenRegisterService,getKitchenProfileService} from "../service/auth.service.js"
 
 export const kitchenLogin = async(req , res)=>{
 
@@ -24,6 +24,9 @@ export const kitchenLogin = async(req , res)=>{
         req.app.get('io')
     )
 
+  if (result.conflict) {
+      return res.status(409).json(result)
+  }
   console.log(result)
 
     res.status(200).json({
@@ -71,18 +74,7 @@ export const kitchenLogout = async (req, res) => {
 }
 
 export const kitchenRegister = async(req , res)=>{
-
-    const {kitchen_id,password,recovery_contact_email,recovery_contact_phone,is_active} = req.body;
-
-    if(!kitchen_id || password || is_active ){
-        throw BadRequestError("Missing required Details")
-    }
-    const newKitchenUser = await kitchenRegisterService(req.body);
-    res.status(201).json({
-        success:true,
-        newKitchenUser
-    })
-    
+    await kitchenRegisterService(req.body)
 }
 
 

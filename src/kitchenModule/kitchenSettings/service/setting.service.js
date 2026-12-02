@@ -44,6 +44,10 @@ export const updateAcceptingOrdersService = async (kitchenId, acceptingOrders) =
 }
 
 export const getKitchenSecurityInfoService = async (kitchenUserId, { historyLimit = 10 } = {}) => {
+    const limit = Number(historyLimit)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw BadRequestError('historyLimit must be between 1 and 100')
+    }
  
     const currentSession = await Session.findOne({
         where: { kitchenUserId, status: 'active' },
@@ -54,7 +58,7 @@ export const getKitchenSecurityInfoService = async (kitchenUserId, { historyLimi
         where: { kitchenUserId },
         attributes: ['id', 'success', 'failureReason', 'deviceId', 'ipAddress', 'location', 'sessionEndReason', 'createdAt'],
         order: [['createdAt', 'DESC']],
-        limit: Number(historyLimit),
+        limit,
     })
  
     return {

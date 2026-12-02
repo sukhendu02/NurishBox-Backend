@@ -1,5 +1,6 @@
 // src/utils/token.js
 import jwt from "jsonwebtoken";
+import { randomBytes } from "node:crypto";
 import RefreshToken from "../modules/auth/Models/refreshTokenModel.js";
 import { UnauthorizedError } from "../middleware/ErrorHandler.js";
 
@@ -24,8 +25,7 @@ export const generateTempToken = (phone) => {
 
 export const generateRefreshToken = async (userId,{ipAddress, userAgent}={})=>{
 
-  // const token = crypto.randomBytes(64).toString("hex");
-  const token = crypto.randomUUID(64).toString("hex")
+  const token = randomBytes(64).toString("hex")
   const expiresAt = new Date(Date.now()+7*24*60*60*1000); // 7 days
 
   await RefreshToken.create(

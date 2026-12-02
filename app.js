@@ -1,5 +1,10 @@
 import express, { Router } from "express";
 import cors from "cors";
+
+import swaggerUi from "swagger-ui-express";
+import swaggerSpec from "./src/Config/swagger.js";
+
+
 // import authRoute from "./src/modules/auth/Route/authRoute"
 import authRoute from "./src/modules/auth/Route/authRoute.js";
 import cartRoute from "./src/modules/cart/route/cartRoute.js"
@@ -30,24 +35,32 @@ import driverOrder from './src/driverModule/order/route/driverOrder.route.js'
 const app = express();
 
 
-
+app.set("trust proxy", 1);
 
 // Enable CORS
 app.use(cors({
-    origin: ["http://localhost:5173","http://localhost:5174","http://localhost:8081", process.env.FRONTEND_URL,process.env.KITCHEN_FRONTEND_URL], // ← your Vite frontend exact URL
-    credentials: true,                // ← required because frontend uses withCredentials: true
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization","x-idempotency-key","x-address-id"],
-  }));
+  origin: ["http://localhost:5173", "http://localhost:5174", "http://localhost:8081", process.env.FRONTEND_URL, process.env.KITCHEN_FRONTEND_URL], // ← your Vite frontend exact URL
+  credentials: true,                // ← required because frontend uses withCredentials: true
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-idempotency-key", "x-address-id"],
+}));
 
 
-app.use("/api/v1/webhook",webhookRoute)
+app.use("/api/v1/webhook", webhookRoute)
+
+
+
+// API docs (skip in production if the API is private)
+if (process.env.NODE_ENV !== "production") {
+  app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  app.get("/api-docs.json", (req, res) => res.json(swaggerSpec));
+}
 
 // Body parser
 app.use(express.json());
 
 app.use(cookieParser());         // must be before sessionMiddleware
-app.use(sessionMiddleware); 
+app.use(sessionMiddleware);
 
 
 
@@ -55,11 +68,11 @@ app.use(sessionMiddleware);
 // USER ROUTES
 app.use("/api/v1/auth", authRoute);
 app.use("/api/v1/cart", cartRoute);
-app.use("/api/v1/menu",productRoute)
-app.use("/api/v1/user",userRoute)
-app.use("/api/v1/order",orderRoute)
-app.use("/api/v1/payment",paymentRoute)
-app.use("/api/v1/coupon",couponRoute)
+app.use("/api/v1/menu", productRoute)
+app.use("/api/v1/user", userRoute)
+app.use("/api/v1/order", orderRoute)
+app.use("/api/v1/payment", paymentRoute)
+app.use("/api/v1/coupon", couponRoute)
 
 
 
@@ -67,13 +80,13 @@ app.use("/api/v1/coupon",couponRoute)
 
 app.use("/api/v1/kitchen/auth", kitchenAuth);
 
-app.use("/api/v1/kitchen/product",kitchenCatalog);
+app.use("/api/v1/kitchen/product", kitchenCatalog);
 
-app.use("/api/v1/kitchen/orders",kitchenOrder);
+app.use("/api/v1/kitchen/orders", kitchenOrder);
 
-app.use("/api/v1/kitchen/settings",kitchenSettings);
+app.use("/api/v1/kitchen/settings", kitchenSettings);
 
-app.use("/api/v1/kitchen/reports",kitchenReports);
+app.use("/api/v1/kitchen/reports", kitchenReports);
 
 
 
@@ -83,6 +96,10 @@ app.use("/api/v1/driver/auth", driverAuth);
 app.use("/api/v1/driver/order", driverOrder);
 
 
+
+
+
+
 // Health check
 app.get("/health", (req, res) => {
   res.status(200).json({ status: "OK" });
@@ -90,13 +107,13 @@ app.get("/health", (req, res) => {
 // // API VERSIONING
 // app.use("/api/v1", (req, res) => {
 //   res.status(200).json({ message: "Welcome to the API version 1" });
-  
+
 // });
 
 // ── 404 — must be AFTER all routes ───────────────────────────────
 app.use(notFoundHandler);
- 
+
 // ── Global error handler — must be LAST ──────────────────────────
 app.use(errorHandler);
- 
+
 export default app;

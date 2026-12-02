@@ -27,7 +27,7 @@ const DriverReview = sequelize.define(
   
 
   {
-    tableName: 'product_review',
+    tableName: 'driver_review',
     timestamps: true,
     underscored: true,
 

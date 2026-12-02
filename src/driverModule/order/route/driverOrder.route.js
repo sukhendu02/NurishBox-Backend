@@ -4,9 +4,11 @@ import { Router } from "express";
 const router = Router();
 
 import { driverAuth } from "../../../middleware/driverAuth.js";
-import { listAvailableOrders,acceptOrder,orderDetailsDriver,orderPickup,deliverOrder,getDriverOrderHistory,getDriverStats,getCashSummary } from "../controller/driverorder.controller.js";
+import { listAvailableOrders,acceptOrder,orderDetailsDriver,orderPickup,deliverOrder,getDriverOrderHistory,getDriverStats,getCashSummary,listAcceptedOrder } from "../controller/driverorder.controller.js";
 
 router.get('/available',driverAuth,listAvailableOrders )
+
+router.get('/active',driverAuth,listAcceptedOrder )
 
 router.post('/accept/:id',driverAuth,acceptOrder )
 

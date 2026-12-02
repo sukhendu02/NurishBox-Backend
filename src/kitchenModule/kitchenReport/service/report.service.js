@@ -2,6 +2,13 @@ import { Op } from 'sequelize'
 import Order from '../../../models/order.js'
 import Product from '../../../models/product.js'
 import KitchenInventory from '../../../models/kitchenInventory.js'
+import { BadRequestError } from '../../../middleware/ErrorHandler.js'
+
+const reportDate = (date) => {
+    const value = date ? new Date(date) : new Date()
+    if (Number.isNaN(value.getTime())) throw BadRequestError('date must be valid')
+    return value
+}
 
 const formatHourLabel = (hour) => {
     const period = hour < 12 ? 'AM' : 'PM'
@@ -11,7 +18,7 @@ const formatHourLabel = (hour) => {
 
 export const getKitchenHourlyTrendService = async (kitchenId, { date } = {}) => {
 
-    const targetDate = date ? new Date(date) : new Date()
+    const targetDate = reportDate(date)
     const startOfDay = new Date(targetDate)
     startOfDay.setHours(0, 0, 0, 0)
     const endOfDay = new Date(targetDate)
@@ -42,7 +49,7 @@ export const getKitchenHourlyTrendService = async (kitchenId, { date } = {}) => 
 
 export const getKitchenDashboardStatsService = async (kitchenId, { date } = {}) => {
  
-    const targetDate = date ? new Date(date) : new Date()
+    const targetDate = reportDate(date)
     const startOfDay = new Date(targetDate)
     startOfDay.setHours(0, 0, 0, 0)
     const endOfDay = new Date(targetDate)

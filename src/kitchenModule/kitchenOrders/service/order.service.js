@@ -3,7 +3,7 @@ import { assertKitchenOwnership } from "../../../middleware/kitchenAuth.js"
 import Order from "../../../models/order.js"
 import OrderItem from "../../../models/orderItem.js"
 import Payment from "../../../models/payment.js"
-import { Op } from "sequelize"
+import { cast, col, Op, where as sequelizeWhere } from "sequelize"
 import { User } from "../../../modules/auth/Models/user.js"
 import Address from "../../../models/address.js"
 
@@ -157,7 +157,7 @@ export const updateKitchenOrderStatusService = async (kitchenId, orderId, reques
 
 // CANCELLATION
 
-const CANCELLABLE_STATUSES = ['PLACED', 'CONFIRMED', 'PREPARING','OUT_FOR_DELIVERY']
+const CANCELLABLE_STATUSES = ['PLACED', 'CONFIRMED', 'PREPARING']
  
 const REASON_LABELS = {
     OUT_OF_STOCK: 'Out of stock',
@@ -170,10 +170,6 @@ export const cancelKitchenOrderService = async (kitchenId, orderId, reason) => {
  
     if (!REASON_LABELS[reason]) {
         throw BadRequestError('A valid cancellation reason is required')
-    }
- 
-    if (!reason.trim()) {
-        throw BadRequestError('A note is required when reason is OTHER')
     }
  
     const order = await Order.findByPk(orderId, {

@@ -48,7 +48,7 @@ export const updateInventoryAvailability=async(req ,res)=>{
     console.log(id,kitchenId,isAvailable)
  
     if (typeof isAvailable !== 'boolean') {
-        BadRequestError('isAvailable must be true or false')
+        throw BadRequestError('isAvailable must be true or false')
     }
  
     const item = await updateInventoryAvailabilityService(kitchenId, id, isAvailable)

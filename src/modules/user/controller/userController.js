@@ -3,6 +3,7 @@ import { BadRequestError } from "../../../middleware/ErrorHandler.js";
 import { getUserProfileServcie, updateUserProfileService,createUserAddressService,getUserAllAddressesService,getSingleAddressService,updateUserAddressService,
     deleteUserAddressService,setDefaultAddressService,
 getmyOrderService} from "../service/userService.js";
+import { submitReviewService } from "../service/submitReview.js";
 export const getUserProfile = async (req, res) => {
 
     const userId = req.user.id;
@@ -70,10 +71,10 @@ export const deleteUserAddress = async(req,res)=>{
     const userId= req.user.id;
     const {addressId} = req.params;
     // Fetch user addresses from database using userId
-    const deletedAddress = await deleteUserAddressService(userId, addressId);
+    await deleteUserAddressService(userId, addressId);
     res.status(200).json({
         success: true,
-        message:deleteUserAddress ? "Address deleted successfully" : "Address not found or already deleted",
+        message:"Address deleted successfully",
     });
 }
 
@@ -103,9 +104,14 @@ export const getmyOrders = async (req,res)=>{
 
 // SUBMIT REVIEW
 export const  submitReview = async(req,res)=>{
-    const { orderId } = req.params;
+    const { orderId, dishes, delivery, review } = req.body;
     const userId = req.user.id;
-    const { items = [], driver } = req.body;
+    const items = (dishes || []).filter(dish => dish.stars > 0).map(dish => ({
+        orderItemId: dish.dishId,
+        rating: dish.stars,
+        review,
+    }));
+    const driver = delivery?.stars > 0 ? { rating: delivery.stars, review } : null;
 
     if(!orderId || !userId ){
         throw BadRequestError("Missing required fields")
