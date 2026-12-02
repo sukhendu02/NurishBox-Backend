@@ -153,7 +153,7 @@ console.log("hi 2")
         // Cached objects are shared between drivers, so copy before adding per-driver fields
   let orders = perKitchen.flat().map((o) => ({
     ...o,
-    driverToKitchenKm: driverLat === null ? null : round1(haversineKm(driverLat, driverLng, o.kitchen.lat, o.kitchen.lng)),
+    driverToKitchenKm: driverLat === null ? null : round1(harversineDistance(driverLat, driverLng, o.kitchen.lat, o.kitchen.lng)),
     waitingMinutes: Math.max(0, Math.floor((now - new Date(o.createdAt).getTime()) / 60000)),
   }))
   if (sort === 'nearest') orders.sort((a, b) => (a.driverToKitchenKm ?? Infinity) - (b.driverToKitchenKm ?? Infinity))
@@ -259,6 +259,67 @@ export async function closeDeliveriesOfDeadOrders(deliveries, orderById) {
 }
 
 
+/** GET /orders/active: the driver's accepted orders that are still in progress. */
+export const listActiveOrdersService = async (driverId) => {
+  const deliveries = await Delivery.findAll({
+    where: { driverId, status: { [Op.in]: LIVE_DELIVERY_STATES } },
+    order: [['assignedAt', 'ASC']],
+    raw: true,
+  })
+  if (!deliveries.length) return { orders: [], cancelledOrders: [] }
+
+  const orderIds = deliveries.map((d) => d.orderId)
+  const [orders, kitchens, itemCounts] = await Promise.all([
+    Order.findAll({ where: { id: { [Op.in]: orderIds } }, attributes: ['id', 'status', 'specialInstr'], raw: true }),
+    Kitchen.findAll({
+      where: { id: { [Op.in]: [...new Set(deliveries.map((d) => d.kitchenId))] } },
+      attributes: ['id', 'name', 'line1', 'line2', 'city', 'pincode', 'latitude', 'longitude', 'contactPhone'],
+      raw: true,
+    }),
+    OrderItem.findAll({
+      where: { orderId: { [Op.in]: orderIds } },
+      attributes: ['orderId', [fn('COUNT', col('id')), 'cnt']],
+      group: ['orderId'],
+      raw: true,
+    }),
+  ])
+  const orderById = Object.fromEntries(orders.map((o) => [o.id, o]))
+  const kitchenById = Object.fromEntries(kitchens.map((k) => [k.id, k]))
+  const itemsByOrder = Object.fromEntries(itemCounts.map((c) => [c.orderId, Number(c.cnt)]))
+
+  const cancelledOrders = await closeDeliveriesOfDeadOrders(deliveries, orderById)
+
+  const cards = deliveries
+    .filter((d) => orderById[d.orderId] && !DEAD_ORDER_STATUSES.includes(orderById[d.orderId].status))
+    .map((d) => {
+      const o = orderById[d.orderId]
+      const k = kitchenById[d.kitchenId]
+      return {
+        deliveryId: d.id,
+        orderId: d.orderId,
+        orderNumber: d.orderNumber,
+        deliveryStatus: d.status, // ASSIGNED | PICKED_UP
+        kitchenStatus: o.status,
+        canPickup: d.status === 'ASSIGNED' && canPickupOrderStatus(o.status), // app enables the Pickup button on this
+        kitchen: { id: k.id, name: k.name, address: kitchenAddress(k), lat: Number(k.latitude), lng: Number(k.longitude), phone: k.contactPhone },
+        drop: {
+          address: d.dropAddress,
+          lat: d.dropLat === null ? null : Number(d.dropLat),
+          lng: d.dropLng === null ? null : Number(d.dropLng),
+          customerName: d.customerName,
+          customerMobile: d.customerMobile,
+        },
+        paymentMode: d.paymentMode,
+        codAmount: Number(d.codAmount),
+        itemsCount: itemsByOrder[d.orderId] || 0,
+        specialInstr: o.specialInstr,
+        assignedAt: d.assignedAt,
+        pickedUpAt: d.pickedUpAt,
+      }
+    })
+
+  return { orders: cards, cancelledOrders }
+}
 
 export const orderDetailsDriverService=async(driverId,orderId)=>{
   const d = await Delivery.findOne({ where: { orderId, driverId }, raw: true })
@@ -348,7 +409,7 @@ export const orderPickupService = async (driverId, orderId, { lat, lng } = {}) =
       let note = null
       if (dLat !== null) {
         const kitchen = await Kitchen.findByPk(d.kitchenId, { attributes: ['latitude', 'longitude'], transaction: t, raw: true })
-        const km = kitchen ? haversineKm(dLat, dLng, kitchen.latitude, kitchen.longitude) : null
+        const km = kitchen ? harversineDistance(dLat, dLng, kitchen.latitude, kitchen.longitude) : null
         if (km !== null) note = `${Math.round(km * 1000)} m from kitchen`
       }
 

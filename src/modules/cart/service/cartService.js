@@ -357,6 +357,8 @@ export const checkItemAvailabilityService = async(kitchenId,items)=>{
         unavailable.push({ productId, reason: 'not_available' })
       } else if (inv.quantity === 0) {
         unavailable.push({ productId, reason: 'out_of_stock' })
+      } else if (inv.quantity < quantity) {
+        unavailable.push({ productId, reason: 'insufficient_stock' })
       } else {
         available.push({ productId, quantity, availableQty: inv.quantity })
       }

@@ -1,7 +1,6 @@
-import { count } from "node:console";
-import { NotFoundError } from "../../../middleware/ErrorHandler.js";
 import Product from "../../../models/product.js"
 import { Op } from "sequelize";
+import { BadRequestError } from "../../../middleware/ErrorHandler.js";
 import Kitchen from "../../../models/kitchen.js";
 import {findClosestOperationalKitchen} from "../../../utils/kitchen/closestKitchen.js"
 import KitchenInventory from "../../../models/kitchenInventory.js";
@@ -26,6 +25,19 @@ export const getallItemsService = async(query,context={})=>{
 
   const { kitchenId, latitude, longitude } = context
 
+  const numericFilter = (value, name) => {
+    if (value === undefined || value === null || value === '') return null
+    const number = Number(value)
+    if (!Number.isFinite(number) || number < 0) throw BadRequestError(`Invalid ${name}`)
+    return number
+  }
+  const lowerPrice = numericFilter(minPrice, 'minPrice')
+  const upperPrice = numericFilter(maxPrice, 'maxPrice')
+  const lowerCalories = numericFilter(minCalories, 'minCalories')
+  const upperCalories = numericFilter(maxCalories, 'maxCalories')
+  if (lowerPrice !== null && upperPrice !== null && lowerPrice > upperPrice) throw BadRequestError('minPrice cannot exceed maxPrice')
+  if (lowerCalories !== null && upperCalories !== null && lowerCalories > upperCalories) throw BadRequestError('minCalories cannot exceed maxCalories')
+
    const { kitchen, status, message } = await resolveKitchen(kitchenId, latitude, longitude)
 
   
@@ -42,6 +54,8 @@ export const getallItemsService = async(query,context={})=>{
     where.category = cats.length === 1 ? cats[0] : { [Op.in]: cats };
   }
 
+  if (search?.trim()) where.name = { [Op.iLike]: `%${search.trim()}%` };
+
    if (type) {
     where.type = type.trim().toUpperCase();
   }
@@ -54,19 +68,19 @@ export const getallItemsService = async(query,context={})=>{
    if (featured === "true") where.isFeatured = true;
  if (popular === "true") where.isPopular = true;
 
-  if (minPrice || maxPrice) {
+  if (lowerPrice !== null || upperPrice !== null) {
     where.basePrice = {};
-    if (minPrice) where.basePrice[Op.gte] = parseFloat(minPrice);
-    if (maxPrice) where.basePrice[Op.lte] = parseFloat(maxPrice);
+    if (lowerPrice !== null) where.basePrice[Op.gte] = lowerPrice;
+    if (upperPrice !== null) where.basePrice[Op.lte] = upperPrice;
   }
   if (query.discounted === 'true') {
   where.discountPrice = { [Op.ne]: null };
 }
 
-   if (minCalories || maxCalories) {
+   if (lowerCalories !== null || upperCalories !== null) {
     where.caloriesKcal = {};
-    if (minCalories) where.caloriesKcal[Op.gte] = parseInt(minCalories);
-    if (maxCalories) where.caloriesKcal[Op.lte] = parseInt(maxCalories);
+    if (lowerCalories !== null) where.caloriesKcal[Op.gte] = lowerCalories;
+    if (upperCalories !== null) where.caloriesKcal[Op.lte] = upperCalories;
   }
 
    const sortMap = {
@@ -81,8 +95,10 @@ export const getallItemsService = async(query,context={})=>{
     const orderBy = sortMap[sortBy] ?? ["isFeatured", "DESC"];
 
   // ── Pagination calculation ─────────────────────────────
-  const pageNum  = Math.max(1, parseInt(page));
-  const limitNum = Math.min(50, Math.max(1, parseInt(limit))); // cap at 50
+  const parsedPage = Number(page)
+  const parsedLimit = Number(limit)
+  const pageNum = Number.isSafeInteger(parsedPage) ? Math.max(1, parsedPage) : 1
+  const limitNum = Number.isSafeInteger(parsedLimit) ? Math.min(50, Math.max(1, parsedLimit)) : 10
   const offset   = (pageNum - 1) * limitNum;
 
 

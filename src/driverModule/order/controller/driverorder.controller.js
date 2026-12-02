@@ -1,4 +1,4 @@
-import { listAvailableOrdersService,acceptOrderService,orderDetailsDriverService,orderPickupService ,deliverOrderService,getDriverStatsService,listHistoryService,getCashSummaryService} from "../service/driverorder.service.js"
+import { listAvailableOrdersService,acceptOrderService,orderDetailsDriverService,orderPickupService ,deliverOrderService,getDriverStatsService,listHistoryService,getCashSummaryService,listActiveOrdersService} from "../service/driverorder.service.js"
 
 
 export const listAvailableOrders = async (req,res) =>{
@@ -8,6 +8,12 @@ export const listAvailableOrders = async (req,res) =>{
         success:true,
         ...result
     })
+}
+
+export const listAcceptedOrder = async (req,res) =>{
+
+  const result = await listActiveOrdersService(req.driver.id)
+    res.status(200).json({ success: true, ...result })
 }
 
 

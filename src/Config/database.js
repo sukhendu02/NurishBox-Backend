@@ -6,24 +6,24 @@
 
 import { Sequelize } from "sequelize";
 import { pathToFileURL } from "url";
-import path             from "path";
+import path from "path";
 import { fileURLToPath } from "url";
-import config           from "./config.js";
+import config from "./config.js";
 
-const env      = process.env.NODE_ENV || "development";
+const env = process.env.NODE_ENV || "development";
 const dbConfig = config[env];
 
 // ── Single shared instance ────────────────────────────────────────
 export const sequelize = new Sequelize(dbConfig.url, {
-  dialect:        dbConfig.dialect,
-  logging:        dbConfig.logging,
-  pool:           dbConfig.pool,
+  dialect: dbConfig.dialect,
+  logging: dbConfig.logging,
+  pool: dbConfig.pool,
   dialectOptions: dbConfig.dialectOptions || {},
 });
 
 // ── Auto-load all models from src/models/ ─────────────────────────
 async function loadModels() {
-  const __dirname  = path.dirname(fileURLToPath(import.meta.url));
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const modelsPath = path.join(__dirname, "../models");
 
   const { default: fs } = await import("fs");
@@ -59,7 +59,7 @@ export async function connectDB() {
     // alter: true  → dev (updates columns to match model)
     // alter: false → production (use migrations instead)
     const alter = env === "development";
-     await sequelize.sync({ alter :true});
+    await sequelize.sync({ alter: true });
     console.log(`✅ Tables synced (alter: ${alter})`);
 
   } catch (err) {

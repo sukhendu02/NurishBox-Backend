@@ -1,4 +1,4 @@
-import { BadRequestError } from "../../../middleware/ErrorHandler.js"
+import { AppError, BadRequestError } from "../../../middleware/ErrorHandler.js"
 // import KitchenUser from "../../../models/kitchenUser.js"
 import KitchenUser from "../../../models/kitchenUser.js"
 import bcrypt from 'bcrypt'
@@ -96,6 +96,16 @@ export const kitchenLoginService = async( kitchenCode,
 //   }
 // }
   
+
+  if (activeSession && !confirmKick) {
+    return {
+      conflict: true,
+      activeSession: {
+        deviceLabel: activeSession.deviceLabel,
+        loggedInSince: activeSession.issuedAt,
+      },
+    }
+  }
 
   // ACCESS TOKEN
   const accessToken = jwt.sign(
@@ -214,7 +224,7 @@ export const kitchenLogoutService = async (kitchenUserId) => {
   })
 
   if (!session) {
-      BadRequestError('No active session found')
+      throw BadRequestError('No active session found')
   }
 
   await session.update({
@@ -234,9 +244,7 @@ export const kitchenLogoutService = async (kitchenUserId) => {
 
 
 export const kitchenRegisterService = async(kitchenData) =>{
-    // validateKitchneData(kitchenData);
-
-    
+    throw new AppError('Kitchen registration is not implemented', 501, 'NOT_IMPLEMENTED')
 }
 
 
@@ -259,7 +267,7 @@ export const getKitchenProfileService = async(kitchenUserId)=>{
 })
 
 if (!kitchenUser) {
-    throwBadRequestError('Profile not found')
+    throw BadRequestError('Profile not found')
 }
 
 return kitchenUser

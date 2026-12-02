@@ -10,11 +10,67 @@ import bcrypt from 'bcrypt';
 import { sequelize } from "../../../Config/database.js";
 import jwt from 'jsonwebtoken'
 import Delivery from '../../../models/delivery.js'
+import DriverDocument from '../../../models/driverDocument.js'
+import DriverKitchen from '../../../models/driverKitchen.js'
+import Kitchen from '../../../models/kitchen.js'
 import { LIVE_DELIVERY_STATES } from "../../order/service/driverorder.service.js";
 const OTP_EXPIRY_MIN = 5
 const MAX_ATTEMPTS = 5
 const MAX_SENDS_PER_10_MIN = 10
 const BLOCKED = ['SUSPENDED', 'INACTIVE']
+
+export const getDriverProfileService = async (driverId) => {
+    const driver = await Driver.findByPk(driverId, {
+        attributes: ['id', 'name', 'mobile', 'status', 'isOnline', 'vehicleType',
+            'vehicleNumber', 'rating_sum', 'rating_count', 'lastSeenAt',
+            'verifiedAt', 'createdAt', 'updatedAt'],
+        raw: true,
+    })
+    if (!driver) throw NotFoundError('Driver')
+
+    const [documents, mappings] = await Promise.all([
+        DriverDocument.findAll({
+            where: { driverId },
+            attributes: ['id', 'docType', 'docNumber', 'fileUrl', 'expiryDate',
+                'status', 'remarks', 'verifiedAt', 'createdAt', 'updatedAt'],
+            order: [['createdAt', 'ASC']],
+            raw: true,
+        }),
+        DriverKitchen.findAll({
+            where: { driverId, isActive: true },
+            attributes: ['kitchenId'],
+            raw: true,
+        }),
+    ])
+
+    const kitchenIds = mappings.map(({ kitchenId }) => kitchenId)
+    const kitchens = kitchenIds.length ? await Kitchen.findAll({
+        where: { id: { [Op.in]: kitchenIds } },
+        attributes: ['id', 'name', 'contactPhone', 'line1', 'line2', 'city',
+            'state', 'pincode', 'latitude', 'longitude'],
+        order: [['name', 'ASC']],
+        raw: true,
+    }) : []
+
+    const ratingCount = Number(driver.rating_count) || 0
+    return {
+        id: driver.id,
+        name: driver.name,
+        mobile: driver.mobile,
+        status: driver.status,
+        isOnline: driver.isOnline,
+        vehicleType: driver.vehicleType,
+        vehicleNumber: driver.vehicleNumber,
+        rating: ratingCount ? Number(driver.rating_sum) / ratingCount : null,
+        ratingCount,
+        lastSeenAt: driver.lastSeenAt,
+        verifiedAt: driver.verifiedAt,
+        createdAt: driver.createdAt,
+        updatedAt: driver.updatedAt,
+        documents,
+        kitchens,
+    }
+}
 
 
 

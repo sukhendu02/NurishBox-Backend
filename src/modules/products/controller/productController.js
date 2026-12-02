@@ -73,7 +73,7 @@ export const getSuggestedItems = async(req,res)=>{
 
  
   const cartItems =  await getCartItemsbyUserOrSession(getIdentity(req))
-  const suggestedItems = await getSuggestedItemsService(kitchenId,cartItems.items);
+  const suggestedItems = await getSuggestedItemsService(kitchenId,cartItems?.items ?? []);
 console.log(suggestedItems)
   res.status(200).json({
     success: true, 

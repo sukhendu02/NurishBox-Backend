@@ -33,7 +33,7 @@ export const getUserProfileServcie = async(userId)=>{
 
 export const updateUserProfileService = async (userId,{name,email,dietary_pref, fitness_goal, dob})=>{
   console.log("Updating user profile for userId:", userId, "with data:", { name, email,dietary_pref, fitness_goal,dob}); 
-  if(!name && !email){
+  if ([name, email, dietary_pref, fitness_goal, dob].every(value => value === undefined)) {
         throw BadRequestError("Provide at least one field to update");
     }
 
@@ -56,7 +56,7 @@ export const updateUserProfileService = async (userId,{name,email,dietary_pref, 
     }
   }
 
-  if(dob && !isAtLeastYearsOld){
+  if(dob && !isAtLeastYearsOld(dob)){
       throw BadRequestError(`You should at least ${MAX_AGE} year old.`)
   }
 
@@ -74,7 +74,7 @@ export const updateUserProfileService = async (userId,{name,email,dietary_pref, 
         id:updateUser.id,
         name:updateUser.name,
         email:updateUser.email,
-        dietry_pref:updateUser.dietry_pref,
+        dietary_pref:updateUser.dietary_pref,
         fitness_goal:updateUser.fitness_goal,
         dob:updateUser.dob,
         
@@ -259,8 +259,8 @@ export const updateUserAddressService = async(userId, addressId, updatedData)=>{
   if (updatedData.pincode   !== undefined){
       if (updatedData.pincode && !/^\d{6}$/.test(updatedData.pincode.trim())) {
     throw BadRequestError('Pincode must be 6 digits')
-    updates.pincode   = updatedData.pincode.trim()
   }
+    updates.pincode = updatedData.pincode.trim()
   }
   if (updatedData.country   !== undefined) updates.country   = updatedData.country.trim()
   

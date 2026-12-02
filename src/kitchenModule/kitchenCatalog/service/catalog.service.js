@@ -1,7 +1,7 @@
 import { Op } from "sequelize"
 import KitchenInventory from "../../../models/kitchenInventory.js"
 import Product from "../../../models/product.js"
-import { NotFoundError } from "../../../middleware/ErrorHandler.js"
+import { BadRequestError, NotFoundError } from "../../../middleware/ErrorHandler.js"
 import { assertKitchenOwnership } from "../../../middleware/kitchenAuth.js"
 
 export const getKitchenCatalogService = async (kitchenId, { category, search, page = 1, limit = 20 })=>{
@@ -42,7 +42,7 @@ export const getKitchenCatalogService = async (kitchenId, { category, search, pa
 
 export const importProductsToKitchenService = async(kitchenId,productIds)=>{
     if (!Array.isArray(productIds) || productIds.length === 0) {
-        BadRequestError('productIds must be a non-empty array')
+        throw BadRequestError('productIds must be a non-empty array')
     }
 
     const validProducts = await Product.findAll({
@@ -205,7 +205,7 @@ export const updateInventoryAvailabilityService = async (kitchenId, id, isAvaila
  
 export const updateInventoryQuantityService = async (kitchenId, inventoryId, quantity) => {
  
-    if (quantity === undefined || quantity === null || Number.isNaN(quantity) || quantity < 0) {
+    if (!Number.isInteger(quantity) || quantity < 0) {
         throw BadRequestError('A valid, non-negative quantity is required')
     }
  
