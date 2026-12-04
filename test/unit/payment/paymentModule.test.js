@@ -11,6 +11,7 @@ process.env.RAZORPAY_WEBHOOK_SECRET = 'payment-module-webhook-secret'
 const { sequelize } = await import('../../../src/Config/database.js')
 const { default: Order } = await import('../../../src/models/order.js')
 const { default: Payment } = await import('../../../src/models/payment.js')
+const { default: Refund } = await import('../../../src/models/refund.js')
 const { default: Cart } = await import('../../../src/models/cart.js')
 const { default: CartItem } = await import('../../../src/models/cartItems.js')
 const { default: CouponRedemption } = await import('../../../src/models/couponRedemption.js')
@@ -35,6 +36,19 @@ const webhook = (event, entity) => Buffer.from(JSON.stringify({ event, payload: 
   payment: { entity: event === 'refund.processed' ? { order_id: 'rzp-order-1' } : entity },
   refund: { entity: event === 'refund.processed' ? entity : undefined },
 } }))
+
+test('refund model links each refund to one payment and deduplicates internal and provider operations', () => {
+  assert.equal(Refund.tableName, 'refunds')
+  assert.equal(Refund.rawAttributes.paymentId.allowNull, false)
+  assert.equal(Refund.rawAttributes.operationKey.unique, true)
+  assert.equal(Refund.rawAttributes.razorpayRefundId.unique, true)
+  assert.equal(Refund.rawAttributes.amount.allowNull, false)
+  assert.deepEqual(Refund.rawAttributes.status.values, ['PENDING', 'PROCESSING', 'PROCESSED', 'FAILED'])
+  assert.deepEqual(Refund.rawAttributes.reason.values, [
+    'PAYMENT_EXPIRED', 'ORDER_CANCELLED', 'DUPLICATE_PAYMENT', 'CUSTOMER_COMPLAINT', 'OTHER',
+  ])
+  assert.equal(typeof Refund.associate, 'function')
+})
 
 test('payment routes protect create and verify; webhook uses raw body', () => {
   for (const path of ['/create-order', '/verify']) {

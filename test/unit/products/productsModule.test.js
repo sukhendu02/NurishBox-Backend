@@ -265,20 +265,42 @@ test('catalogue controller uses selected address and guards lookup by user', asy
   assert.equal(res.body.kitchen.id, 'k1')
 })
 
-test('catalogue controller falls back to default address or guest coordinates', async t => {
+test('catalogue controller uses current coordinates for a signed-in user and a guest', async t => {
   t.mock.method(console, 'log', () => {})
   const address = t.mock.method(Address, 'findOne', async () => null)
   const allKitchens = t.mock.method(Kitchen, 'findAll', async () => [kitchen()])
   catalogue(t)
   const userRes = response()
   await getAllItems({ user: { id: 'u1' }, headers: {}, query: { lat: '22.5', lng: '88.3' } }, userRes)
-  assert.deepEqual(address.mock.calls[0].arguments[0].where, { userId: 'u1', isDefault: true })
+  assert.equal(address.mock.callCount(), 0)
   assert.equal(userRes.body.status, 'open')
   const guestRes = response()
   await getAllItems({ headers: {}, query: { lat: '22.5', lng: '88.3' } }, guestRes)
-  assert.equal(address.mock.callCount(), 1)
+  assert.equal(address.mock.callCount(), 0)
   assert.equal(allKitchens.mock.callCount(), 2)
   assert.equal(guestRes.body.success, true)
+})
+
+test('catalogue controller uses the default saved address when coordinates are absent', async t => {
+  t.mock.method(console, 'log', () => {})
+  const address = t.mock.method(Address, 'findOne', async () => ({ kitchenId: 'k1', latitude: 22.5, longitude: 88.3 }))
+  t.mock.method(Kitchen, 'findOne', async () => kitchen())
+  catalogue(t)
+  const res = response()
+  await getAllItems({ user: { id: 'u1' }, headers: {}, query: {} }, res)
+  assert.deepEqual(address.mock.calls[0].arguments[0].where, { userId: 'u1', isDefault: true })
+  assert.equal(res.body.kitchen.id, 'k1')
+})
+
+test('catalogue controller does not reuse a saved outlet when current location is unavailable', async t => {
+  t.mock.method(console, 'log', () => {})
+  const address = t.mock.method(Address, 'findOne', async () => ({ kitchenId: 'k1' }))
+  catalogue(t)
+  const res = response()
+  await getAllItems({ user: { id: 'u1' }, headers: {}, query: { currentLocation: 'true' } }, res)
+  assert.equal(address.mock.callCount(), 0)
+  assert.equal(res.body.kitchen, null)
+  assert.equal(res.body.canOrder, false)
 })
 
 test('suggestions controller handles a guest with no cart', async t => {

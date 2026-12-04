@@ -103,6 +103,7 @@ test('idempotent Razorpay placement reuses the saved gateway order', async t => 
   assert.equal(create.mock.callCount(), 0)
 })
 
+
 test('placement rejects an address outside the user account', async t => {
   t.mock.method(Order, 'findOne', async () => null)
   const findAddress = t.mock.method(Address, 'findOne', async query => {
@@ -191,6 +192,7 @@ test('Razorpay placement uses paise and leaves cart items until payment succeeds
   t.mock.method(sequelize, 'transaction', async callback => callback({ id: 'transaction-1' }))
   t.mock.method(Order, 'create', async values => {
     assert.equal(values.status, 'PENDING')
+    assert.equal(values.placedAt, null)
     return { id: 'order-1' }
   })
   t.mock.method(OrderItem, 'bulkCreate', async () => {})

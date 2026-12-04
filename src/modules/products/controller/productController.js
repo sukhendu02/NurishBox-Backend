@@ -22,7 +22,7 @@ export const getAllItems = async(req,res)=>{
             attributes: ['kitchenId', 'latitude', 'longitude'],
           })
         // Fallback to default address if no header sent
-        : await Address.findOne({
+        : req.query.currentLocation === 'true' || (latitude != null && longitude != null) ? null : await Address.findOne({
             where:      { userId: req.user.id, isDefault: true },
             attributes: ['kitchenId', 'latitude', 'longitude'],
           })

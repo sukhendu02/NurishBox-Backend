@@ -232,6 +232,7 @@ export const payandplaceOrderService = async(userId,{addressId=null,idempotencyK
                 return existing
          }
       }
+
     
 
 // GET THE ADDRESSS 
@@ -453,7 +454,7 @@ const order = await sequelize.transaction(async(t)=>{
         userId,
         addressId,
         orderNumber:orderNum,
-        status:      'PENDING', // COD → confirmed immediately
+        status:      'PENDING',
         subtotal:    parseFloat(subtotal.toFixed(2)),
         baseDeliveryFee,
         savingsAmt,
@@ -464,7 +465,7 @@ const order = await sequelize.transaction(async(t)=>{
         couponDiscountAmount,
         specialInstr: specialInstructions || null,
         idempotencyKey: idempotencyKey || null,
-        placedAt: new Date(),
+        placedAt: null,
     },
     {transaction:t}
 )

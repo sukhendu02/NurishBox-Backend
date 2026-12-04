@@ -9,10 +9,10 @@ import Address from "../../../models/address.js"
 
 export const getKitchenOrdersService = async (kitchenId, { status, page = 1, limit = 20 }) => {
  
-    const where = { kitchenId }
+    const where = { kitchenId, status: { [Op.ne]: 'PENDING' } }
     if (status) {
-        const statuses = status.split(',').map((s) => s.trim())
-        where.status = statuses.length > 1 ? { [Op.in]: statuses } : statuses[0]
+        const statuses = status.split(',').map((s) => s.trim()).filter((s) => s && s !== 'PENDING')
+        if (statuses.length) where.status = statuses.length > 1 ? { [Op.in]: statuses } : statuses[0]
     }
  
     const offset = (page - 1) * limit
