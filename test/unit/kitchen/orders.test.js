@@ -30,6 +30,15 @@ test('live order list is scoped to kitchen and paginated oldest first', async t 
   assert.equal(result.pagination.totalPages, 3)
 })
 
+test('kitchen list cannot include unpaid pending orders even when requested', async t => {
+  t.mock.method(Order, 'findAndCountAll', async query => {
+    assert.equal(query.where.kitchenId, 'kitchen-1')
+    assert.equal(query.where.status[Op.ne], 'PENDING')
+    return { count: 0, rows: [] }
+  })
+  await service.getKitchenOrdersService('kitchen-1', { status: 'PENDING' })
+})
+
 test('order detail denies a different kitchen', async t => {
   t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1', kitchenId: 'other-kitchen' }))
   await assert.rejects(service.getKitchenOrderDetailService('kitchen-1', 'order-1'), { statusCode: 403 })
