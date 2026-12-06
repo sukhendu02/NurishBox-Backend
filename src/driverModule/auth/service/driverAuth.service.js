@@ -13,7 +13,7 @@ import Delivery from '../../../models/delivery.js'
 import DriverDocument from '../../../models/driverDocument.js'
 import DriverKitchen from '../../../models/driverKitchen.js'
 import Kitchen from '../../../models/kitchen.js'
-import { LIVE_DELIVERY_STATES } from "../../order/service/driverorder.service.js";
+import { ACTIVE_DELIVERY_STATES } from "../../../constant/orderStatus.js";
 const OTP_EXPIRY_MIN = 5
 const MAX_ATTEMPTS = 5
 const MAX_SENDS_PER_10_MIN = 10
@@ -169,9 +169,6 @@ console.log("login success")
 }
 
 
-const ACTIVE_DELIVERY_STATES = ['ASSIGNED', 'PICKED_UP']
-
-
 export const toggleDriverStatusServer = async(driverId,isOnline)=>{
 
     if (typeof isOnline !== 'boolean') {
@@ -220,7 +217,7 @@ export const logoutDriverService = async (driverId) => {
       if (!driver) throw NotFoundError('Driver ')
    
       const active = await Delivery.count({
-        where: { driverId, status: { [Op.in]: LIVE_DELIVERY_STATES } },
+        where: { driverId, status: { [Op.in]: ACTIVE_DELIVERY_STATES } },
         transaction: t,
       })
       if (active > 0) throw ConflictError('Complete your active orders before logging out. Order')

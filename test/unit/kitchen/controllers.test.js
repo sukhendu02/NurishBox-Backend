@@ -138,6 +138,7 @@ test('kitchen status and detail controllers return owned orders', async t => {
   const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PLACED',
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
   const detail = response()
   await orders.getKitchenOrderDetail(request({ params: { id: 'order-1' } }), detail)
   assert.equal(detail.body.order.id, 'order-1')
@@ -150,6 +151,7 @@ test('kitchen cancellation controller returns the updated order', async t => {
   const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PLACED',
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
   const res = response()
   await orders.cancelKitchenOrder(request({ params: { id: 'order-1' }, body: { cancelReason: 'OUT_OF_STOCK' } }), res)
   assert.equal(res.body.order.status, 'CANCELLED')

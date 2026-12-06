@@ -11,18 +11,17 @@ import Address from "../../../models/address.js"
 import Payment from "../../../models/payment.js"
 import OrderItem from "../../../models/orderItem.js"
 import { resolvePaymentMode } from "../../../utils/resolvePaymentMode.js"
+import { selectOrderPayment } from '../../../utils/selectOrderPayment.js'
 import { harversineDistance } from "../../../utils/distanceCalc.js"
 import Driver from "../../../models/driver.js"
 import { sequelize } from "../../../Config/database.js"
 import { parse } from "node:path"
 import { DAY_MS, getStatsRanges, parseIstDay } from "../../../utils/driver/isoDates.js";
+import { ACTIVE_DELIVERY_STATES, DEAD_ORDER_STATUSES, OPEN_ORDER_STATUSES,
+  PICKUP_READY_ORDER_STATUSES, PICKUP_EARLY_ORDER_STATUSES } from "../../../constant/orderStatus.js";
 const MAX_ACTIVE_DELIVERIES = 3
 const LIST_LIMIT = 50
-const DEAD_ORDER_STATUSES = ['CANCELLED', 'REFUNDED', 'DELIVERED']
-export const LIVE_DELIVERY_STATES = ['ASSIGNED', 'PICKED_UP']
-// export const DEAD_ORDER_STATUSES = ['CANCELLED', 'REFUNDED']
-
-export const OPEN_ORDER_STATUSES = ['CONFIRMED', 'PREPARING', 'PREPARED'] 
+export { OPEN_ORDER_STATUSES }
 
 
 // true  = driver may only pick up after the kitchen marks the order PREPARED
@@ -32,7 +31,7 @@ const REQUIRE_PREPARED = (process.env.DRIVER_REQUIRE_PREPARED ?? 'true') !== 'fa
 
 // OUT_FOR_DELIVERY is allowed so a retry (or a kitchen that already moved it) never blocks the driver
 export const canPickupOrderStatus = (status) =>
-  (REQUIRE_PREPARED ? ['PREPARED', 'OUT_FOR_DELIVERY'] : ['PREPARING', 'PREPARED', 'OUT_FOR_DELIVERY']).includes(status)
+  (REQUIRE_PREPARED ? PICKUP_READY_ORDER_STATUSES : PICKUP_EARLY_ORDER_STATUSES).includes(status)
 
 const WINDOW_HOURS = Number(process.env.AVAILABLE_WINDOW_HOURS || 12000)
 const CACHE_TTL_MS = Number(process.env.AVAILABLE_CACHE_TTL_MS || 3000)
@@ -82,7 +81,12 @@ async function getKitchenOpenOrders(kitchenId) {
       OrderItem.findAll({ where: { orderId: { [Op.in]: orderIds } }, attributes: ['orderId', [fn('COUNT', col('id')), 'cnt']], group: ['orderId'], raw: true }),
     ])
     const addrById = Object.fromEntries(addresses.map((a) => [a.id, a]))
-    const payByOrder = Object.fromEntries(payments.map((p) => [p.orderId, p]))
+    const paymentsByOrder = new Map()
+    for (const payment of payments) {
+      const list = paymentsByOrder.get(payment.orderId) || []
+      list.push(payment)
+      paymentsByOrder.set(payment.orderId, list)
+    }
     const itemsByOrder = Object.fromEntries(itemCounts.map((c) => [c.orderId, Number(c.cnt)]))
   
     const kitchenCard = {
@@ -95,7 +99,7 @@ async function getKitchenOpenOrders(kitchenId) {
   
     return orders.map((o) => {
       const a = addrById[o.addressId]
-      const { paymentMode, codAmount } = resolvePaymentMode(payByOrder[o.id], o)
+      const { paymentMode, codAmount } = resolvePaymentMode(selectOrderPayment(paymentsByOrder.get(o.id) || [], o.status), o)
       return {
         orderId: o.id,
         orderNumber: o.orderNumber,
@@ -197,7 +201,7 @@ export const acceptOrderService = async(driverId,orderId)=>{
            // 6. Snapshot what the driver needs (later address edits must not change history)
       const [address, payment] = await Promise.all([
         Address.findByPk(order.addressId, { transaction: t }),
-        Payment.findOne({ where: { orderId }, transaction: t }),
+        Payment.findOne({ where: { orderId, [Op.or]: [{ method: 'COD' }, { method: 'RAZORPAY', status: 'PAID' }] }, transaction: t }),
       ])
       const { paymentMode, codAmount } = resolvePaymentMode(payment, order)
  
@@ -244,7 +248,7 @@ export async function closeDeliveriesOfDeadOrders(deliveries, orderById) {
     for (const d of dead) {
       const [changed] = await Delivery.update(
         { status: 'CANCELLED', cancelReason: `Order ${orderById[d.orderId].status.toLowerCase()}`, version: literal('version + 1') },
-        { where: { id: d.id, status: { [Op.in]: LIVE_DELIVERY_STATES } }, transaction: t }
+        { where: { id: d.id, status: { [Op.in]: ACTIVE_DELIVERY_STATES } }, transaction: t }
       )
       if (changed > 0) {
         await DeliveryStatusLog.create(
@@ -262,7 +266,7 @@ export async function closeDeliveriesOfDeadOrders(deliveries, orderById) {
 /** GET /orders/active: the driver's accepted orders that are still in progress. */
 export const listActiveOrdersService = async (driverId) => {
   const deliveries = await Delivery.findAll({
-    where: { driverId, status: { [Op.in]: LIVE_DELIVERY_STATES } },
+    where: { driverId, status: { [Op.in]: ACTIVE_DELIVERY_STATES } },
     order: [['assignedAt', 'ASC']],
     raw: true,
   })
@@ -332,7 +336,7 @@ export const orderDetailsDriverService=async(driverId,orderId)=>{
   ])
  
   let deliveryStatus = d.status
-  if (LIVE_DELIVERY_STATES.includes(d.status) && DEAD_ORDER_STATUSES.includes(order?.status)) {
+  if (ACTIVE_DELIVERY_STATES.includes(d.status) && DEAD_ORDER_STATUSES.includes(order?.status)) {
     await closeDeliveriesOfDeadOrders([d], { [orderId]: order })
     deliveryStatus = 'CANCELLED'
   }
@@ -369,6 +373,9 @@ export const orderPickupService = async (driverId, orderId, { lat, lng } = {}) =
 
   // if ((dLat === null) !== (dLng === null)) throw BadRequestError('Send both lat and lng')
   const outcome = await sequelize.transaction(async (t) => {
+    // Use the same lock order as customer cancellation: order, then delivery.
+    const order = await Order.findByPk(orderId, { transaction: t, lock: t.LOCK.UPDATE })
+    if (!order) throw NotFoundError('Order')
     const d = await Delivery.findOne({ where: { orderId, driverId }, transaction: t, lock: t.LOCK.UPDATE })
     if(!d){
       throw NotFoundError("Delivery");
@@ -376,13 +383,6 @@ export const orderPickupService = async (driverId, orderId, { lat, lng } = {}) =
        // App retry after a network drop (or the driver already moved on): answer success again
        if (d.status === 'PICKED_UP' || d.status === 'DELIVERED') return { delivery: d, already: true }
        if (d.status === 'CANCELLED') throw ConflictError('This order was cancelled')
-      const order = await Order.findByPk(orderId, { transaction: t, lock: t.LOCK.UPDATE })
-       
-       if(!order){
-        throw NotFoundError("Order")
-
-       }
-
           // Order cancelled in the meantime: close the delivery now (committed), then tell the driver
     if (DEAD_ORDER_STATUSES.includes(order.status)) {
       await d.update({ status: 'CANCELLED', cancelReason: `Order ${order.status.toLowerCase()}`, version: d.version + 1 }, { transaction: t })
@@ -504,7 +504,7 @@ export const deliverOrderService = async (driverId, orderId, { lat, lng, collect
  
     if (collected !== null) {
       notes.push(`COD collected ₹${collected.toFixed(2)}`)
-      const payment = await Payment.findOne({ where: { orderId }, transaction: t, lock: t.LOCK.UPDATE })
+      const payment = await Payment.findOne({ where: { orderId, method: 'COD' }, transaction: t, lock: t.LOCK.UPDATE })
       if (payment) await payment.update(codPaidPatch(now), { transaction: t })
       else notes.push('payment record not found')
     }

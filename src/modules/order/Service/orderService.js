@@ -9,6 +9,8 @@ import { calculateCartTotals } from "../../../utils/cartCalculator.js";
 import { generateOrderId } from "../../../utils/generateOrderId.js"
 import OrderItem from "../../../models/orderItem.js";
 import Payment from "../../../models/payment.js";
+import Refund from "../../../models/refund.js";
+import ProductReview from "../../../models/productReview.js";
 import { razorpay } from "../../../Config/razorpay.js";
 import {validateCoupon} from '../../coupon/service/couponService.js'
 
@@ -19,6 +21,8 @@ import Coupon from "../../../models/coupon.js";
 import { calculateEta } from "../../../utils/distanceCalc.js";
 import { calculateEtaService2 } from "../../cart/service/cartService.js";
 import CouponRedemption from "../../../models/couponRedemption.js";
+import { expirePendingOrder, reconcileOrderPayments, recoverRefundsForOrder, getPaymentSummary } from '../../payment/Service/paymentRecovery.js';
+import { attachSelectedPayment, selectOrderPayment } from '../../../utils/selectOrderPayment.js';
 import { where } from "sequelize";
 // import {fetchFullOrder} from "../../payment/Service/paymentService.js"
 
@@ -213,7 +217,7 @@ export const payandplaceOrderService = async(userId,{addressId=null,idempotencyK
             },
               include: [
         { model: OrderItem, as: 'items'   },
-        { model: Payment,   as: 'payment' },
+        { model: Payment,   as: 'payments' },
         { model: Address,   as: 'address' },
       ],
 
@@ -222,14 +226,14 @@ export const payandplaceOrderService = async(userId,{addressId=null,idempotencyK
          if (existing) {
               if (paymentMethod === 'RAZORPAY'){
                 return{
-                  order:existing,
-                    razorpayOrderId: existing.payment?.razorpayOrderId,
+                  order:attachSelectedPayment(existing),
+                    razorpayOrderId: existing.payments?.find(payment => payment.razorpayOrderId)?.razorpayOrderId,
                  amount:          parseFloat(existing.totalAmt),
                 currency:        'INR',
                  keyId:           process.env.RAZORPAY_KEY_ID,
                 }
               }
-                return existing
+                return attachSelectedPayment(existing)
          }
       }
 
@@ -355,7 +359,7 @@ const order = await sequelize.transaction(async(t)=>{
         orderNumber:orderNum,
         status:      'PLACED', 
         subtotal:    parseFloat(subtotal.toFixed(2)),
-        baseDeliveryFee,
+        deliveryFee: effectiveDeliveryFee,
         savingsAmt,
         totalAmt,
         kitchenId:address.kitchenId,
@@ -409,7 +413,7 @@ if(couponId){
 
 })
 
- return Order.findByPk(order.id, {
+ return attachSelectedPayment(await Order.findByPk(order.id, {
     include: [
       {
         model:      OrderItem,
@@ -421,7 +425,7 @@ if(couponId){
       },
       {
         model:      Payment,
-        as:         'payment',
+        as:         'payments',
         attributes: ['id', 'method', 'status', 'amount', 'currency'],
       },
       {
@@ -433,7 +437,7 @@ if(couponId){
         ],
       },
     ],
-  })
+  }))
 
 }
 
@@ -455,8 +459,9 @@ const order = await sequelize.transaction(async(t)=>{
         addressId,
         orderNumber:orderNum,
         status:      'PENDING',
+        paymentExpiresAt: new Date(Date.now() + 5 * 60 * 1000),
         subtotal:    parseFloat(subtotal.toFixed(2)),
-        baseDeliveryFee,
+        deliveryFee: effectiveDeliveryFee,
         savingsAmt,
         totalAmt,
         kitchenId:address.kitchenId,
@@ -546,7 +551,7 @@ const fullOrder = await Order.findByPk(order.order.id, {
       },
       {
         model:      Payment,
-        as:         'payment',
+        as:         'payments',
         attributes: ['id', 'method', 'status', 'amount', 'currency'],
       },
       {
@@ -562,7 +567,7 @@ const fullOrder = await Order.findByPk(order.order.id, {
   
 
 return {
-  order: fullOrder,
+  order: attachSelectedPayment(fullOrder),
 
   razorpayOrderId:
     rzpOrder.id,
@@ -580,6 +585,24 @@ return {
 }
 
 export const getOrderDetailsService = async(userId,{orderId})=>{
+      const owned = await Order.findOne({ where: { id: orderId, userId } })
+      if(!owned) throw NotFoundError("Order")
+      let verificationUnavailable = false
+      if (owned.status === 'PENDING' && owned.paymentExpiresAt) {
+        try {
+          if (Date.now() >= new Date(owned.paymentExpiresAt).getTime()) await expirePendingOrder(orderId)
+          else await reconcileOrderPayments(orderId)
+        } catch (error) {
+          if (error.code !== 'PAYMENT_VERIFICATION_UNAVAILABLE') throw error
+          verificationUnavailable = true
+        }
+      } else if (owned.status === 'CANCELLED') {
+        try { await recoverRefundsForOrder(orderId) }
+        catch (error) {
+          if (error.code !== 'PAYMENT_VERIFICATION_UNAVAILABLE') throw error
+          verificationUnavailable = true
+        }
+      }
       const order = await Order.findOne({
         where:{id:orderId,userId},
               include:[
@@ -589,22 +612,26 @@ export const getOrderDetailsService = async(userId,{orderId})=>{
               attributes:[
                   'id', 'productId', 'productName', 'productImage',
             'productCategory', 'quantity', 'unitPrice', 'totalPrice',
-              ]
+              ],
+              include: [{ model: ProductReview, as: 'review', attributes: ['rating'] }],
           },
         {
           model:      Payment,
-          as:         'payment',
+          as:         'payments',
           attributes: [
-            'id', 'method', 'status', 'amount', 'currency',
-            'razorpayOrderId', 'razorpayPaymentId', 'paidAt',
-            'failureMessage', 'refundId', 'refundAmt', 'refundedAt',
+            'id', 'method', 'status', 'amount', 'currency', 'paidAt',
           ],
+          include: [{
+            model: Refund,
+            as: 'refunds',
+            attributes: ['id', 'amount', 'status', 'reason', 'razorpayRefundId', 'processedAt'],
+          }],
         },
       {
           model:Address,
           as:'address',
           attributes:[
-                'label', 'line1', 'line2', 'landmark',
+                'label', 'receiversName', 'receiversPhone', 'line1', 'line2', 'landmark',
             'city', 'state', 'pincode', 'country',
           ]
       },
@@ -613,7 +640,15 @@ export const getOrderDetailsService = async(userId,{orderId})=>{
       })
 
       if(!order) throw NotFoundError("Order")
-        return order;
+        const data = order.toJSON ? order.toJSON() : { ...order }
+        const payments = data.payments || []
+        const payment = selectOrderPayment(payments, data.status)
+        const refunds = payments.flatMap((entry) => entry.refunds || [])
+        const ratings = (data.items || []).map(item => item.review?.rating).filter(Number.isFinite)
+        return { ...data, ...getPaymentSummary(data, payments, { verificationUnavailable }),
+          payment, refunds, isReviewed: ratings.length > 0,
+          rating: ratings.length ? ratings.reduce((sum, rating) => sum + rating, 0) / ratings.length : null,
+          payments: undefined };
 }
 
 

@@ -7,6 +7,7 @@ const { sequelize } = await import('../../../src/Config/database.js')
 const { User } = await import('../../../src/modules/auth/Models/user.js')
 const { default: Address } = await import('../../../src/models/address.js')
 const { default: Order } = await import('../../../src/models/order.js')
+const { default: Delivery } = await import('../../../src/models/delivery.js')
 const service = await import('../../../src/modules/user/service/userService.js')
 const controller = await import('../../../src/modules/user/controller/userController.js')
 const { default: router } = await import('../../../src/modules/user/route/userRoute.js')
@@ -181,15 +182,37 @@ test('setting a default address unsets other defaults for that user', async t =>
 })
 
 test('order history uses user scope and pagination', async t => {
+  t.mock.method(Delivery, 'findAll', async () => [])
   t.mock.method(Order, 'findAndCountAll', async query => {
     assert.deepEqual(query.where, { userId: 'user-1' })
     assert.equal(query.limit, 5)
     assert.equal(query.offset, 5)
     return { count: 12, rows: [{ id: 'order-6' }] }
   })
+  t.mock.method(Order, 'findAll', async query => {
+    assert.deepEqual(query.where, { id: ['order-6'], userId: 'user-1' })
+    assert.deepEqual(query.include[0].include[0].attributes, ['rating', 'review'])
+    return [{ id: 'order-6', status: 'PLACED', payments: [{ method: 'COD', status: 'PENDING' }] }]
+  })
   const result = await service.getmyOrderService('user-1', { page: '2', limit: '5' })
   assert.equal(result.total, 12)
   assert.deepEqual(result.pagination, { page: 2, limit: 5, totalPage: 3, hasNext: true, hasPrev: true })
+})
+
+test('order history exposes a cancellation deadline and hides eligibility after pickup', async t => {
+  const placedAt = new Date(Date.now() - 30_000).toISOString()
+  const row = { id: 'order-1', status: 'PREPARING', placedAt,
+    payments: [{ method: 'COD', status: 'PENDING' }], items: [] }
+  t.mock.method(Order, 'findAndCountAll', async () => ({ count: 1, rows: [row] }))
+  t.mock.method(Order, 'findAll', async () => [row])
+  let deliveryStatus = 'ASSIGNED'
+  t.mock.method(Delivery, 'findAll', async () => [{ orderId: row.id, status: deliveryStatus }])
+  const accepted = await service.getmyOrderService('user-1')
+  assert.equal(accepted.rows[0].canCancel, true)
+  assert.equal(new Date(accepted.rows[0].cancelBefore).getTime(), new Date(placedAt).getTime() + 120_000)
+  deliveryStatus = 'PICKED_UP'
+  const pickedUp = await service.getmyOrderService('user-1')
+  assert.equal(pickedUp.rows[0].canCancel, false)
 })
 
 test('delete controller reports successful deletion', async t => {

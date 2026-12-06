@@ -2,34 +2,35 @@
 import { NotFoundError } from "../../../middleware/ErrorHandler.js";
 import { verifyAccessToken } from "../../../utils/token.js";
 import { User } from "../../auth/Models/user.js";
-import {payandplaceOrderService,getOrderDetailsService,trackOrderService,verifyOrderOwnership,isTerminal} from "../Service/orderService.js"
+import { payandplaceOrderService, getOrderDetailsService, trackOrderService, verifyOrderOwnership, isTerminal } from "../Service/orderService.js"
+import { cancelOrderService } from "../Service/cancelOrderService.js";
 
-export const placeOrder = async(req,res)=>{
+export const placeOrder = async (req, res) => {
 
-    const {addressId,specialInstr} = req.body || null;
-    const userId =req.user.id;   
-    const idempotencyKey=  req.headers["x-idempotency-key"]
-    const paymentMethod=req.body.paymentMethod
-    const specialInstructions = req.body.specialInstructions || null;
-    
-    const order = await payandplaceOrderService(userId,{addressId,idempotencyKey,paymentMethod,specialInstructions});
-    res.status(201).json({
-        success:true,
-        data:order
-    })
+  const { addressId, specialInstr } = req.body || null;
+  const userId = req.user.id;
+  const idempotencyKey = req.headers["x-idempotency-key"]
+  const paymentMethod = req.body.paymentMethod
+  const specialInstructions = req.body.specialInstructions || null;
+
+  const order = await payandplaceOrderService(userId, { addressId, idempotencyKey, paymentMethod, specialInstructions });
+  res.status(201).json({
+    success: true,
+    data: order
+  })
 }
 
-export const getOrderDetails = async(req,res)=>{
-    const {orderId} = req.params
-    const userId = req.user.id
+export const getOrderDetails = async (req, res) => {
+  const { orderId } = req.params
+  const userId = req.user.id
 
-    console.log(orderId,userId)
-   
-    const ord = await getOrderDetailsService(userId,{orderId})
-    res.status(200).json({
-        success:true,
-        data:ord
-    })
+  console.log(orderId, userId)
+
+  const ord = await getOrderDetailsService(userId, { orderId })
+  res.status(200).json({
+    success: true,
+    data: ord
+  })
 }
 
 // export const trackOrder = async(req,res)=>{
@@ -38,7 +39,7 @@ export const getOrderDetails = async(req,res)=>{
 
 
 // try {
-    
+
 
 //      const order = await verifyOrderOwnership(orderId, userId)
 //    console.log(order)
@@ -90,10 +91,10 @@ function sendEvent(res, event, data) {
 
 export const trackOrder = async (req, res) => {
 
-    
-  const orderId = req.params.orderId  
 
-   // ── Auth ──
+  const orderId = req.params.orderId
+
+  // ── Auth ──
   const token = req.query.token
   if (!token) return res.status(401).json({ success: false, message: 'Unauthorized' })
 
@@ -107,13 +108,13 @@ export const trackOrder = async (req, res) => {
     return res.status(401).json({ success: false, message: 'Invalid token' })
   }
 
-  
-  console.log("orderId:", orderId, "userId ",userId)
+
+  console.log("orderId:", orderId, "userId ", userId)
 
   try {
     const order = await verifyOrderOwnership(orderId, userId)
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' })
-console.log(order)
+    console.log(order)
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
     res.setHeader('Connection', 'keep-alive')
@@ -144,7 +145,7 @@ console.log(order)
     req.on('close', stopPolling)
 
 
-    
+
   } catch (err) {
     console.error('trackOrder error:', err)
     if (!res.headersSent) {
@@ -155,5 +156,10 @@ console.log(order)
   }
 }
 
+// CONTROLLER FOR CANCEL ORDER BY USER WITHIN 2 MINS
+export const cancelOrder = async (req, res) => {
+  const result = await cancelOrderService(req.user.id, req.params.orderId);
+  res.status(200).json({ success: true, data: result });
+}
 
 

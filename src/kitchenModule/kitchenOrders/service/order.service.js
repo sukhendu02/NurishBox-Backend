@@ -1,9 +1,10 @@
-import { BadRequestError, NotFoundError } from "../../../middleware/ErrorHandler.js"
+import { AppError, BadRequestError, NotFoundError } from "../../../middleware/ErrorHandler.js"
 import { assertKitchenOwnership } from "../../../middleware/kitchenAuth.js"
 import Order from "../../../models/order.js"
 import OrderItem from "../../../models/orderItem.js"
 import Payment from "../../../models/payment.js"
-import { cast, col, Op, where as sequelizeWhere } from "sequelize"
+import { cast, col, literal, Op, where as sequelizeWhere } from "sequelize"
+import { attachSelectedPayment, selectOrderPayment } from '../../../utils/selectOrderPayment.js'
 import { User } from "../../../modules/auth/Models/user.js"
 import Address from "../../../models/address.js"
 
@@ -27,8 +28,9 @@ export const getKitchenOrdersService = async (kitchenId, { status, page = 1, lim
         },
         {
             model: Payment,
-            as: 'payment',
-            attributes: ['method', 'status'],
+            as: 'payments',
+            attributes: ['method', 'status', 'paidAt'],
+            separate: true,
         },
         {
             model: User,
@@ -49,7 +51,7 @@ export const getKitchenOrdersService = async (kitchenId, { status, page = 1, lim
     })
  
     return {
-        orders: rows,
+        orders: rows.map(attachSelectedPayment),
         pagination: {
             total: count,
             page: Number(page),
@@ -77,8 +79,8 @@ export const getKitchenOrderDetailService = async (kitchenId, orderId) => {
             },
             {
                 model: Payment,
-                as: 'payment',
-                attributes: ['method', 'status'],
+                as: 'payments',
+                attributes: ['method', 'status', 'paidAt'],
             },
             {
                 model: User,
@@ -99,7 +101,7 @@ export const getKitchenOrderDetailService = async (kitchenId, orderId) => {
  
     assertKitchenOwnership(order.kitchenId, kitchenId)
  
-    return order
+    return attachSelectedPayment(order)
 }
 
 
@@ -142,15 +144,18 @@ export const updateKitchenOrderStatusService = async (kitchenId, orderId, reques
         )
     }
  
-    await order.update({
+    const [updated] = await Order.update({
         status: requestedStatus,
         [TIMESTAMP_FIELD[requestedStatus]]: new Date(),
+    }, {
+        where: { id: order.id, kitchenId, status: order.status },
     })
+    if (!updated) throw new AppError('Order status changed; refresh the order', 409, 'ORDER_STATUS_CHANGED')
  
     return {
         id: order.id,
         orderNumber: order.orderNumber,
-        status: order.status,
+        status: requestedStatus,
     }
 }
  
@@ -190,18 +195,21 @@ export const cancelKitchenOrderService = async (kitchenId, orderId, reason) => {
  
     const cancellationReason = reason
  
-    await order.update({
+    const [updated] = await Order.update({
         status: 'CANCELLED',
         cancelledAt: new Date(),
         cancellationReason,
         cancelledBy: 'KITCHEN',
+    }, {
+        where: { id: order.id, kitchenId, status: order.status },
     })
+    if (!updated) throw new AppError('Order status changed; refresh the order', 409, 'ORDER_STATUS_CHANGED')
  
     return {
         id: order.id,
         orderNumber: order.orderNumber,
-        status: order.status,
-        cancellationReason: order.cancellationReason,
+        status: 'CANCELLED',
+        cancellationReason,
     }
 }
 
@@ -356,14 +364,9 @@ export const getAllKitchenOrdersService = async (
         ]
     }
  
-    const paymentInclude = {
-        model: Payment,
-        as: 'payment',
-        attributes: ['method', 'status','paidAt'],
-        required: !!paymentMethod,
-    }
     if (paymentMethod) {
-        paymentInclude.where = { method: paymentMethod }
+        if (!['COD', 'RAZORPAY'].includes(paymentMethod)) throw BadRequestError('Invalid payment method')
+        where[Op.and] = [literal(`EXISTS (SELECT 1 FROM payments AS p WHERE p.order_id = "Order"."id" AND p.method = '${paymentMethod}')`)]
     }
  
     const offset = (page - 1) * limit
@@ -391,13 +394,12 @@ export const getAllKitchenOrdersService = async (
                                 as: 'address',
                                 attributes: ['receiversName','receiversPhone','line1', 'line2', 'landmark', 'city','state','pincode','latitude','longitude'],
                             },
-            paymentInclude,
         ],
         limit: Number(limit),
         offset: Number(offset),
         order: orderClause,
-        subQuery: false, // safe here — only one-to-one joins (User, Payment) are present, no hasMany
-        distinct: true,  // required alongside subQuery:false so `count` reflects distinct orders, not joined rows
+        subQuery: false, // User and address are one-to-one; payments are fetched after paging.
+        distinct: true,
     })
  
     // OrderItem is hasMany — fetched separately and attached below, rather than
@@ -412,6 +414,18 @@ export const getAllKitchenOrdersService = async (
             attributes: ['id', 'orderId', 'productName', 'productImage', 'quantity','unitPrice', 'totalPrice'],
         })
         : []
+    const paymentRows = orderIds.length
+        ? await Payment.findAll({
+            where: { orderId: { [Op.in]: orderIds } },
+            attributes: ['id', 'orderId', 'method', 'status', 'paidAt', 'createdAt'],
+        })
+        : []
+    const paymentsByOrderId = new Map()
+    for (const payment of paymentRows) {
+        const list = paymentsByOrderId.get(payment.orderId) || []
+        list.push(payment)
+        paymentsByOrderId.set(payment.orderId, list)
+    }
  
     const itemsByOrderId = itemRows.reduce((acc, item) => {
         if (!acc[item.orderId]) acc[item.orderId] = []
@@ -446,7 +460,7 @@ export const getAllKitchenOrdersService = async (
         user: row.user,
 
         // Payment
-        payment: row.payment,
+        payment: selectOrderPayment(paymentsByOrderId.get(row.id) || [], row.status),
 
         // Delivery address
         address: row.address,

@@ -6,7 +6,13 @@ import { User } from "../../auth/Models/user.js"
 import {sequelize} from "../../../Config/database.js"
 import Order from "../../../models/order.js"
 import OrderItem from "../../../models/orderItem.js"
+import ProductReview from "../../../models/productReview.js"
 import Payment from "../../../models/payment.js"
+import Delivery from "../../../models/delivery.js"
+import { CANCEL_ORDER_TIME_LIMIT } from '../../../constant/BusinessConstant.js'
+import { CUSTOMER_CANCELLABLE_ORDER_STATUSES } from '../../../constant/orderStatus.js'
+import { expirePendingOrder, reconcileOrderPayments, recoverRefundsForOrder, getPaymentSummary } from '../../payment/Service/paymentRecovery.js'
+import { selectOrderPayment } from '../../../utils/selectOrderPayment.js'
 import {assignKitchentoAddress} from "../../../utils/kitchen/assignKitchen.js"
 const MAX_AGE = 13; 
 export const getUserProfileServcie = async(userId)=>{
@@ -416,16 +422,31 @@ export const setDefaultAddressService = async (userId, addressId) => {
 export const getmyOrderService = async(userId,query={})=>{
   const { page=1,limit=10} = query;
 
-    const parsedPage = parseInt(page,10);
-    const parsedLimit= parseInt(limit,10);
+    const parsedPage = Math.max(1, parseInt(page,10) || 1);
+    const parsedLimit = Math.min(50, Math.max(1, parseInt(limit,10) || 10));
 
     const offset = (parsedPage-1)*parsedLimit;
-  const {count,rows} = await Order.findAndCountAll({
+  const {count,rows: pageRows} = await Order.findAndCountAll({
     where:{userId},
     order: [['createdAt', 'DESC']],
     limit:parsedLimit,
     offset,
-     include: [
+  });
+  const unavailable = new Set()
+  for (const row of pageRows) {
+    try {
+      if (row.status === 'PENDING' && row.paymentExpiresAt) {
+        if (Date.now() >= new Date(row.paymentExpiresAt).getTime()) await expirePendingOrder(row.id)
+        else await reconcileOrderPayments(row.id)
+      } else if (row.status === 'CANCELLED') await recoverRefundsForOrder(row.id)
+    } catch (error) {
+      if (error.code !== 'PAYMENT_VERIFICATION_UNAVAILABLE') throw error
+      unavailable.add(row.id)
+    }
+  }
+  const fullRows = pageRows.length ? await Order.findAll({
+    where: { id: pageRows.map(row => row.id), userId },
+    include: [
     {
       model: OrderItem,
       as: 'items',
@@ -433,14 +454,13 @@ export const getmyOrderService = async(userId,query={})=>{
         'id', 'productId', 'productName', 'productImage',
         'productCategory', 'quantity', 'unitPrice', 'totalPrice',
       ],
+      include: [{ model: ProductReview, as: 'review', attributes: ['rating', 'review'] }],
     },
     {
       model: Payment,
-      as: 'payment',
+      as: 'payments',
       attributes: [
-        'id', 'method', 'status', 'amount', 'currency',
-        'razorpayOrderId', 'razorpayPaymentId', 'paidAt',
-        'failureMessage', 'refundId', 'refundAmt', 'refundedAt',
+        'id', 'method', 'status', 'amount', 'currency', 'paidAt',
       ],
     },
     {
@@ -452,8 +472,32 @@ export const getmyOrderService = async(userId,query={})=>{
       ],
     },
   ],
-  distinct: true,
-  });
+  }) : [];
+  const deliveries = pageRows.length ? await Delivery.findAll({
+    where: { orderId: pageRows.map(row => row.id) },
+    attributes: ['orderId', 'status'],
+    raw: true,
+  }) : [];
+  const deliveryByOrderId = new Map(deliveries.map(delivery => [delivery.orderId, delivery.status]))
+  const byId = new Map(fullRows.map(row => [row.id, row]))
+  const rows = pageRows.map(pageRow => {
+    const row = byId.get(pageRow.id) || pageRow
+    const data = row.toJSON ? row.toJSON() : { ...row }
+    const payments = data.payments || []
+    const summary = getPaymentSummary(data, payments, { verificationUnavailable: unavailable.has(row.id) })
+    const payment = selectOrderPayment(payments, data.status)
+    const placedAt = data.placedAt && new Date(data.placedAt).getTime()
+    const cancelBefore = Number.isFinite(placedAt)
+      ? new Date(placedAt + CANCEL_ORDER_TIME_LIMIT).toISOString() : null
+    const deliveryStatus = deliveryByOrderId.get(data.id)
+    const canCancel = Boolean(cancelBefore && Date.now() < new Date(cancelBefore).getTime()
+      && CUSTOMER_CANCELLABLE_ORDER_STATUSES.includes(data.status)
+      && (!deliveryStatus || ['AVAILABLE', 'ASSIGNED', 'CANCELLED'].includes(deliveryStatus)))
+    return { ...data, ...summary, payment,
+      canCancel, cancelBefore,
+      isReviewed: (data.items || []).some(item => Boolean(item.review)),
+      payments: undefined }
+  })
   return{
     rows,
     total:count,

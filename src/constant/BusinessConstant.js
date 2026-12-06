@@ -1,0 +1,1 @@
+export const CANCEL_ORDER_TIME_LIMIT = 2 * 60 * 1000;

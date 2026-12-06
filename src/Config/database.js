@@ -56,11 +56,7 @@ export async function connectDB() {
       `✅ Models loaded: ${Object.keys(sequelize.models).join(", ")}`
     );
 
-    // alter: true  → dev (updates columns to match model)
-    // alter: false → production (use migrations instead)
-    const alter = env === "development";
-    await sequelize.sync({ alter: true });
-    console.log(`✅ Tables synced (alter: ${alter})`);
+    // Schema changes are applied by Sequelize CLI migrations.
 
   } catch (err) {
     console.error("❌ DB connection failed:", err.message);

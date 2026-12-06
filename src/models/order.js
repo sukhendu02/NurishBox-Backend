@@ -29,6 +29,7 @@ const Order = sequelize.define(
       unique: true,
     },
 
+
     // ── Status ────────────────────────────────────────────────────
     status: {
       type: DataTypes.ENUM(
@@ -148,6 +149,10 @@ const Order = sequelize.define(
       type: DataTypes.DATE,
       allowNull: true,
     },
+    paymentRetryLeaseUntil: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
   },
   {
     tableName: 'orders',
@@ -168,7 +173,6 @@ Order.associate = (models) => {
   Order.belongsTo(models.Address, { foreignKey: 'addressId', as: 'address' })
   Order.belongsTo(models.Coupon, { foreignKey: 'couponId', as: 'coupon' })
   Order.hasMany(models.OrderItem, { foreignKey: 'orderId', as: 'items', onDelete: 'CASCADE' })
-  Order.hasOne(models.Payment, { foreignKey: 'orderId', as: 'payment' })
   Order.hasMany(models.Payment, {
     foreignKey: 'orderId',
     as: 'payments',
