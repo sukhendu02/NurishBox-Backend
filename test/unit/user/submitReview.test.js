@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { UniqueConstraintError } from 'sequelize'
 
 process.env.DATABASE_URL ||= 'postgres://test:test@localhost:5432/nurishbox_test'
 
@@ -34,10 +35,10 @@ test('review service validates ratings before opening a transaction', async t =>
   assert.equal(transaction.mock.callCount(), 0)
 })
 
-test('review service requires a delivered order owned by the user', async t => {
+test('review service requires an owned delivered or refunded order', async t => {
   t.mock.method(sequelize, 'transaction', async callback => callback({}))
   t.mock.method(Order, 'findOne', async query => {
-    assert.deepEqual(query.where, { id: 'order-1', userId: 'user-1', status: 'DELIVERED' })
+    assert.deepEqual(query.where, { id: 'order-1', userId: 'user-1', status: ['DELIVERED', 'REFUNDED'] })
     return null
   })
   await assert.rejects(submitReviewService('order-1', 'user-1', []), { statusCode: 403 })
@@ -76,6 +77,20 @@ test('review service rejects an order item from another order', async t => {
   assert.equal(create.mock.callCount(), 0)
 })
 
+test('review service reports a clear error for a previously reviewed item', async t => {
+  t.mock.method(sequelize, 'transaction', async callback => callback({}))
+  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1' }))
+  t.mock.method(OrderItem, 'findOne', async () => ({ id: 'item-1', productId: 'product-1' }))
+  t.mock.method(ProductReview, 'create', async () => { throw new UniqueConstraintError({}) })
+  const increment = t.mock.method(Product, 'increment', async () => {})
+
+  await assert.rejects(
+    submitReviewService('order-1', 'user-1', [{ orderItemId: 'item-1', rating: 5 }]),
+    { statusCode: 400, message: 'This order has already been reviewed' },
+  )
+  assert.equal(increment.mock.callCount(), 0)
+})
+
 test('driver-only review finds the delivery and increments the driver rating', async t => {
   t.mock.method(sequelize, 'transaction', async callback => callback({ id: 'tx-1' }))
   t.mock.method(Order, 'findOne', async () => ({ id: 'order-1' }))
@@ -101,7 +116,7 @@ test('driver-only review finds the delivery and increments the driver rating', a
 test('review controller maps the storefront payload to product and driver reviews', async t => {
   t.mock.method(sequelize, 'transaction', async callback => callback({}))
   t.mock.method(Order, 'findOne', async query => {
-    assert.deepEqual(query.where, { id: 'order-1', userId: 'user-1', status: 'DELIVERED' })
+    assert.deepEqual(query.where, { id: 'order-1', userId: 'user-1', status: ['DELIVERED', 'REFUNDED'] })
     return { id: 'order-1' }
   })
   t.mock.method(OrderItem, 'findOne', async query => {

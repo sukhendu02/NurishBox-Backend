@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 
-// No database or Razorpay network calls are made in this suite.
 process.env.DATABASE_URL ||= 'postgres://test:test@localhost:5432/nurishbox_test'
 process.env.RAZORPAY_KEY_ID = 'rzp_test_payment_module'
 process.env.RAZORPAY_KEY_SECRET = 'payment-module-test-secret'
@@ -14,262 +13,202 @@ const { default: Payment } = await import('../../../src/models/payment.js')
 const { default: Refund } = await import('../../../src/models/refund.js')
 const { default: Cart } = await import('../../../src/models/cart.js')
 const { default: CartItem } = await import('../../../src/models/cartItems.js')
+const { default: OrderItem } = await import('../../../src/models/orderItem.js')
+const { default: Coupon } = await import('../../../src/models/coupon.js')
 const { default: CouponRedemption } = await import('../../../src/models/couponRedemption.js')
 const { razorpay } = await import('../../../src/Config/razorpay.js')
 const service = await import('../../../src/modules/payment/Service/paymentService.js')
-const controller = await import('../../../src/modules/payment/Controller/paymentController.js')
-const { default: paymentRouter } = await import('../../../src/modules/payment/Route/paymentRoute.js')
-const { default: webhookRouter } = await import('../../../src/modules/payment/Route/webhookRoute.js')
+const { confirmCapturedPayment } = await import('../../../src/modules/payment/Service/confirmPayment.js')
+const { validHmac } = await import('../../../src/modules/payment/Service/paymentProvider.js')
 
-const signature = (body, secret) => createHmac('sha256', secret).update(body).digest('hex')
-const response = () => ({
-  statusCode: 200, body: null,
-  status(code) { this.statusCode = code; return this },
-  json(body) { this.body = body; return this },
+const sign = (body, secret) => createHmac('sha256', secret).update(body).digest('hex')
+const providerPayment = (status = 'captured') => ({
+  id: 'pay-1', order_id: 'rzp-order-1', amount: 19050, currency: 'INR', status,
 })
-const paymentDetails = (overrides = {}) => ({
-  orderId: 'order-1', razorpayOrderId: 'rzp-order-1', razorpayPaymentId: 'rzp-payment-1',
-  razorpaySignature: signature('rzp-order-1|rzp-payment-1', process.env.RAZORPAY_KEY_SECRET),
-  ...overrides,
+const order = (overrides = {}) => ({
+  id: 'order-1', userId: 'user-1', status: 'PENDING', totalAmt: '190.50',
+  subtotal: '180.50', createdAt: new Date(Date.now() - 20_000),
+  paymentExpiresAt: new Date(Date.now() + 240_000), couponId: null,
+  async update(values) { Object.assign(this, values) }, ...overrides,
 })
-const webhook = (event, entity) => Buffer.from(JSON.stringify({ event, payload: {
-  payment: { entity: event === 'refund.processed' ? { order_id: 'rzp-order-1' } : entity },
-  refund: { entity: event === 'refund.processed' ? entity : undefined },
-} }))
+const attempt = (overrides = {}) => ({
+  id: 'attempt-1', orderId: 'order-1', method: 'RAZORPAY', status: 'PENDING',
+  amount: '190.50', razorpayOrderId: 'rzp-order-1', razorpayPaymentId: null,
+  async update(values) { Object.assign(this, values) }, ...overrides,
+})
+const webhook = (event, entity) => Buffer.from(JSON.stringify({
+  event, payload: event === 'refund.processed'
+    ? { refund: { entity } }
+    : { payment: { entity } },
+}))
+const mockTransaction = t => t.mock.method(sequelize, 'transaction', async callback =>
+  callback({ LOCK: { UPDATE: 'UPDATE' } }))
 
-test('refund model links each refund to one payment and deduplicates internal and provider operations', () => {
-  assert.equal(Refund.tableName, 'refunds')
-  assert.equal(Refund.rawAttributes.paymentId.allowNull, false)
-  assert.equal(Refund.rawAttributes.operationKey.unique, true)
-  assert.equal(Refund.rawAttributes.razorpayRefundId.unique, true)
-  assert.equal(Refund.rawAttributes.amount.allowNull, false)
-  assert.deepEqual(Refund.rawAttributes.status.values, ['PENDING', 'PROCESSING', 'PROCESSED', 'FAILED'])
-  assert.deepEqual(Refund.rawAttributes.reason.values, [
-    'PAYMENT_EXPIRED', 'ORDER_CANCELLED', 'DUPLICATE_PAYMENT', 'CUSTOMER_COMPLAINT', 'OTHER',
-  ])
-  assert.equal(typeof Refund.associate, 'function')
-})
-
-test('payment routes protect create and verify; webhook uses raw body', () => {
-  for (const path of ['/create-order', '/verify']) {
-    const route = paymentRouter.stack.find(layer => layer.route?.path === path)?.route
-    assert.ok(route)
-    assert.equal(route.methods.post, true)
-    assert.equal(route.stack.length, 2)
-  }
-  const route = webhookRouter.stack.find(layer => layer.route?.path === '/')?.route
-  assert.ok(route)
-  assert.equal(route.methods.post, true)
-  assert.equal(route.stack.length, 2)
+test('HMAC comparison accepts the exact digest and rejects malformed signatures', () => {
+  const body = Buffer.from('{"event":"payment.captured"}')
+  assert.equal(validHmac(body, sign(body, process.env.RAZORPAY_WEBHOOK_SECRET), process.env.RAZORPAY_WEBHOOK_SECRET), true)
+  assert.equal(validHmac(body, 'bad', process.env.RAZORPAY_WEBHOOK_SECRET), false)
 })
 
-test('fetchFullOrder returns the order with item, payment, and address relations', async t => {
-  const full = { id: 'order-1', items: [], payment: {}, address: {} }
-  t.mock.method(Order, 'findByPk', async (id, query) => {
-    assert.equal(id, 'order-1')
-    assert.deepEqual(query.include.map(entry => entry.as), ['items', 'payment', 'address'])
-    return full
-  })
-  assert.equal(await service.fetchFullOrder('order-1'), full)
+test('verify rejects a valid signature when Razorpay reports authorized, not captured', async t => {
+  t.mock.method(Order, 'findOne', async () => order())
+  t.mock.method(Payment, 'findOne', async () => attempt({ razorpayOrderId: 'rzp-order-1' }))
+  t.mock.method(razorpay.payments, 'fetch', async () => providerPayment('authorized'))
+  const tx = mockTransaction(t)
+  await assert.rejects(service.verifyPaymentService('user-1', {
+    orderId: 'order-1', razorpayOrderId: 'rzp-order-1', razorpayPaymentId: 'pay-1',
+    razorpaySignature: sign('rzp-order-1|pay-1', process.env.RAZORPAY_KEY_SECRET),
+  }), { code: 'PAYMENT_PROCESSING' })
+  assert.equal(tx.mock.callCount(), 0)
 })
 
-test('createPaymentOrderService rejects missing orders and payment records', async t => {
-  const find = t.mock.method(Order, 'findOne', async query => {
-    assert.deepEqual(query.where, { userId: 'user-1', id: 'order-1', status: 'PENDING' })
-    return null
-  })
-  await assert.rejects(service.createPaymentOrderService('user-1', 'order-1'), { statusCode: 404 })
-  find.mock.restore()
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', payment: null }))
-  await assert.rejects(service.createPaymentOrderService('user-1', 'order-1'), { statusCode: 400 })
+test('verify checks ownership, stored order ID, signature and provider amount', async t => {
+  const findOrder = t.mock.method(Order, 'findOne', async () => null)
+  const details = { orderId: 'order-1', razorpayOrderId: 'rzp-order-1', razorpayPaymentId: 'pay-1',
+    razorpaySignature: sign('rzp-order-1|pay-1', process.env.RAZORPAY_KEY_SECRET) }
+  await assert.rejects(service.verifyPaymentService('user-1', details), { statusCode: 404 })
+  findOrder.mock.mockImplementation(async () => order())
+  const findPayment = t.mock.method(Payment, 'findOne', async () => null)
+  await assert.rejects(service.verifyPaymentService('user-1', details), { statusCode: 400 })
+  findPayment.mock.mockImplementation(async () => attempt())
+  await assert.rejects(service.verifyPaymentService('user-1', { ...details, razorpaySignature: 'bad' }), { statusCode: 400 })
+  t.mock.method(razorpay.payments, 'fetch', async () => ({ ...providerPayment(), amount: 1 }))
+  await assert.rejects(service.verifyPaymentService('user-1', details), { code: 'PAYMENT_MISMATCH' })
 })
 
-test('createPaymentOrderService reuses a saved Razorpay order', async t => {
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', totalAmt: '190.50', payment: { razorpayOrderId: 'rzp-order-1' } }))
-  const full = { id: 'order-1' }
-  t.mock.method(Order, 'findByPk', async () => full)
-  const create = t.mock.method(razorpay.orders, 'create', async () => { throw new Error('unexpected gateway call') })
-  const result = await service.createPaymentOrderService('user-1', 'order-1')
-  assert.equal(result.razorpayOrderId, 'rzp-order-1')
-  assert.equal(result.amount, 190.5)
-  assert.equal(result.order, full)
-  assert.equal(create.mock.callCount(), 0)
-})
-
-test('createPaymentOrderService creates a gateway order in paise and saves its ID', async t => {
-  const update = t.mock.fn(async () => {})
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', orderNumber: 'NB-1', totalAmt: '190.50', payment: { update } }))
-  const create = t.mock.method(razorpay.orders, 'create', async request => {
-    assert.equal(request.amount, 19050)
-    assert.equal(request.receipt, 'rcpt_NB-1')
-    assert.deepEqual(request.notes, { orderId: 'order-1', userId: 'user-1' })
-    return { id: 'rzp-order-1' }
-  })
-  const full = { id: 'order-1' }
-  t.mock.method(Order, 'findByPk', async () => full)
-  const result = await service.createPaymentOrderService('user-1', 'order-1')
-  assert.deepEqual(update.mock.calls[0].arguments[0], { razorpayOrderId: 'rzp-order-1' })
-  assert.equal(result.order, full)
-  assert.equal(create.mock.callCount(), 1)
-})
-
-test('verifyPaymentService rejects incomplete details and orders outside the user account', async t => {
-  const find = t.mock.method(Order, 'findOne', async query => {
-    assert.deepEqual(query.where, { id: 'order-1', userId: 'user-1' })
-    return null
-  })
-  await assert.rejects(service.verifyPaymentService('user-1', paymentDetails({ razorpaySignature: null })), { statusCode: 400 })
-  assert.equal(find.mock.callCount(), 0)
-  await assert.rejects(service.verifyPaymentService('user-1', paymentDetails()), { statusCode: 404 })
-})
-
-test('verifyPaymentService rejects bad signatures and a different stored Razorpay order', async t => {
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', payment: { status: 'PENDING', razorpayOrderId: 'rzp-order-1' } }))
-  const transaction = t.mock.method(sequelize, 'transaction', async () => { throw new Error('unexpected transaction') })
-  await assert.rejects(service.verifyPaymentService('user-1', paymentDetails({ razorpaySignature: 'bad' })), { statusCode: 400 })
-  await assert.rejects(service.verifyPaymentService('user-1', paymentDetails({
-    razorpayOrderId: 'other-order',
-    razorpaySignature: signature('other-order|rzp-payment-1', process.env.RAZORPAY_KEY_SECRET),
-  })), { statusCode: 400 })
-  assert.equal(transaction.mock.callCount(), 0)
-})
-
-test('verifyPaymentService is idempotent when the payment is already paid', async t => {
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', payment: { status: 'PAID', razorpayOrderId: 'rzp-order-1' } }))
-  const full = { id: 'order-1', payment: { status: 'PAID' } }
-  t.mock.method(Order, 'findByPk', async () => full)
-  const transaction = t.mock.method(sequelize, 'transaction', async () => { throw new Error('unexpected transaction') })
-  assert.equal(await service.verifyPaymentService('user-1', paymentDetails()), full)
-  assert.equal(transaction.mock.callCount(), 0)
-})
-
-test('valid payment verification updates payment and order and clears the user cart', async t => {
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', payment: { status: 'PENDING', razorpayOrderId: 'rzp-order-1' }, couponId: null }))
-  const transactionToken = { id: 'transaction-1' }
-  t.mock.method(sequelize, 'transaction', async callback => callback(transactionToken))
-  const paymentUpdate = t.mock.method(Payment, 'update', async (values, query) => {
-    assert.equal(values.status, 'PAID')
-    assert.equal(values.razorpayPaymentId, 'rzp-payment-1')
-    assert.deepEqual(query.where, { orderId: 'order-1' })
-    assert.equal(query.transaction, transactionToken)
-  })
-  const orderUpdate = t.mock.method(Order, 'update', async (values, query) => {
-    assert.equal(values.status, 'PLACED')
-    assert.deepEqual(query.where, { id: 'order-1' })
-  })
-  t.mock.method(Cart, 'findOne', async query => {
-    assert.deepEqual(query.where, { userId: 'user-1' })
-    return { id: 'cart-1' }
-  })
-  const clear = t.mock.method(CartItem, 'destroy', async query => {
-    assert.deepEqual(query.where, { cartId: 'cart-1' })
-    assert.equal(query.transaction, transactionToken)
-  })
-  const full = { id: 'order-1', payment: { status: 'PAID' } }
-  t.mock.method(Order, 'findByPk', async () => full)
-  assert.equal(await service.verifyPaymentService('user-1', paymentDetails()), full)
-  for (const mock of [paymentUpdate, orderUpdate, clear]) assert.equal(mock.mock.callCount(), 1)
-})
-
-test('valid payment verification tolerates an already removed cart', async t => {
-  t.mock.method(Order, 'findOne', async () => ({ id: 'order-1', payment: { status: 'PENDING', razorpayOrderId: 'rzp-order-1' }, couponId: null }))
-  t.mock.method(sequelize, 'transaction', async callback => callback({}))
-  t.mock.method(Payment, 'update', async () => {})
-  t.mock.method(Order, 'update', async () => {})
-  t.mock.method(Cart, 'findOne', async () => null)
-  const clear = t.mock.method(CartItem, 'destroy', async () => { throw new Error('unexpected cart clear') })
-  t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1' }))
-  assert.deepEqual(await service.verifyPaymentService('user-1', paymentDetails()), { id: 'order-1' })
-  assert.equal(clear.mock.callCount(), 0)
-})
-
-test('valid payment verification records an active coupon redemption once', async t => {
-  t.mock.method(Order, 'findOne', async () => ({
-    id: 'order-1', payment: { status: 'PENDING', razorpayOrderId: 'rzp-order-1' },
-    couponId: 'coupon-1', couponDiscountAmount: 20,
-  }))
-  t.mock.method(sequelize, 'transaction', async callback => callback({ id: 'transaction-1' }))
-  t.mock.method(Payment, 'update', async () => {})
-  t.mock.method(Order, 'update', async () => {})
-  t.mock.method(CouponRedemption, 'findOne', async () => null)
-  const redemption = t.mock.method(CouponRedemption, 'create', async values => {
-    assert.deepEqual(values, {
-      couponId: 'coupon-1', userId: 'user-1', orderId: 'order-1',
-      discountAmount: 20, status: 'ACTIVE',
-    })
-  })
-  const clearCoupon = t.mock.method(Cart, 'update', async values => {
-    assert.deepEqual(values, { appliedCouponId: null })
-  })
-  t.mock.method(Cart, 'findOne', async () => null)
-  t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1' }))
-  await service.verifyPaymentService('user-1', paymentDetails())
-  assert.equal(redemption.mock.callCount(), 1)
-  assert.equal(clearCoupon.mock.callCount(), 1)
-})
-
-test('webhook rejects an invalid signature before querying payment', async t => {
-  const find = t.mock.method(Payment, 'findOne', async () => { throw new Error('unexpected query') })
-  await assert.rejects(service.handleWebhookService(webhook('payment.captured', { order_id: 'rzp-order-1' }), 'bad'), { statusCode: 400 })
-  assert.equal(find.mock.callCount(), 0)
-})
-
-test('captured webhook marks payment and order paid and clears the cart', async t => {
-  const raw = webhook('payment.captured', { order_id: 'rzp-order-1', id: 'rzp-payment-1' })
-  const update = t.mock.fn(async values => { assert.equal(values.status, 'PAID') })
+test('captured payment claims the placeholder and places once', async t => {
+  const current = order()
+  const initial = attempt()
+  const tx = mockTransaction(t)
+  t.mock.method(Order, 'findByPk', async () => current)
   t.mock.method(Payment, 'findOne', async query => {
-    assert.deepEqual(query.where, { razorpayOrderId: 'rzp-order-1' })
-    return { orderId: 'order-1', status: 'PENDING', update }
+    if (query.where.razorpayPaymentId === 'pay-1') return null
+    return initial
   })
-  t.mock.method(sequelize, 'transaction', async callback => callback({ id: 'transaction-1' }))
-  const orderUpdate = t.mock.method(Order, 'update', async values => { assert.equal(values.status, 'PLACED') })
-  t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1', userId: 'user-1', couponId: null }))
-  t.mock.method(Cart, 'findOne', async () => ({ id: 'cart-1' }))
-  const clear = t.mock.method(CartItem, 'destroy', async query => { assert.deepEqual(query.where, { cartId: 'cart-1' }) })
-  assert.deepEqual(await service.handleWebhookService(raw, signature(raw, process.env.RAZORPAY_WEBHOOK_SECRET)), { received: true })
-  assert.equal(update.mock.callCount(), 1)
-  assert.equal(orderUpdate.mock.callCount(), 1)
-  assert.equal(clear.mock.callCount(), 1)
+  t.mock.method(Cart, 'findOne', async () => null)
+  const result = await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
+  assert.equal(result.outcome, 'PLACED')
+  assert.equal(current.status, 'PLACED')
+  assert.equal(initial.status, 'PAID')
+  assert.equal(initial.razorpayPaymentId, 'pay-1')
+  assert.equal(tx.mock.callCount(), 1)
+  const replay = await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
+  assert.equal(replay.outcome, 'ALREADY_PLACED')
 })
 
-test('duplicate captured webhook acknowledges without changing payment twice', async t => {
-  const raw = webhook('payment.captured', { order_id: 'rzp-order-1', id: 'rzp-payment-1' })
-  const update = t.mock.fn(async () => {})
-  t.mock.method(Payment, 'findOne', async () => ({ status: 'PAID', update }))
-  assert.deepEqual(await service.handleWebhookService(raw, signature(raw, process.env.RAZORPAY_WEBHOOK_SECRET)), { received: true })
-  assert.equal(update.mock.callCount(), 0)
+test('a captured payment after expiry creates one durable refund intent', async t => {
+  const current = order({ paymentExpiresAt: new Date(Date.now() - 1) })
+  const initial = attempt()
+  mockTransaction(t)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(Payment, 'findOne', async query => query.where.razorpayPaymentId === 'pay-1' ? null : initial)
+  const createRefund = t.mock.method(Refund, 'findOrCreate', async () => [{ id: 'refund-1' }, true])
+  const result = await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
+  assert.equal(result.outcome, 'REFUND_PENDING')
+  assert.equal(current.status, 'CANCELLED')
+  assert.equal(initial.status, 'REFUND_PENDING')
+  assert.equal(createRefund.mock.callCount(), 1)
+  assert.equal(createRefund.mock.calls[0].arguments[0].defaults.reason, 'PAYMENT_EXPIRED')
 })
 
-test('failed webhook records the failure only for a pending payment', async t => {
-  const raw = webhook('payment.failed', { order_id: 'rzp-order-1', error_description: 'Card declined' })
-  const update = t.mock.fn(async values => {
-    assert.equal(values.status, 'FAILED')
-    assert.equal(values.failureMessage, 'Card declined')
+test('a second capture cannot replace a successful payment', async t => {
+  const current = order({ status: 'PLACED' })
+  const additional = attempt({ id: 'attempt-2', razorpayPaymentId: 'pay-1' })
+  mockTransaction(t)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(Payment, 'findOne', async query => query.where.razorpayPaymentId === 'pay-1' ? additional : attempt())
+  t.mock.method(Refund, 'findOrCreate', async () => [{ id: 'refund-2' }, true])
+  const result = await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
+  assert.equal(result.outcome, 'REFUND_PENDING')
+  assert.equal(current.status, 'PLACED')
+  assert.equal(additional.status, 'REFUND_PENDING')
+})
+
+test('confirmation leaves an edited cart item intact', async t => {
+  const current = order()
+  const initial = attempt()
+  mockTransaction(t)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(Payment, 'findOne', async query => query.where.razorpayPaymentId === 'pay-1' ? null : initial)
+  t.mock.method(Cart, 'findOne', async () => ({ id: 'cart-1', appliedCouponId: null }))
+  t.mock.method(OrderItem, 'findAll', async () => [{ productId: 'product-1', quantity: 2 }])
+  t.mock.method(CartItem, 'findAll', async () => [{ id: 'cart-item-1', productId: 'product-1', quantity: 3, updatedAt: new Date() }])
+  const destroy = t.mock.method(CartItem, 'destroy', async () => 1)
+  await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
+  assert.equal(destroy.mock.callCount(), 0)
+})
+
+test('invalid coupon cancels a captured order and records a refund intent', async t => {
+  const current = order({ couponId: 'coupon-1' })
+  const initial = attempt()
+  mockTransaction(t)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(Payment, 'findOne', async query => query.where.razorpayPaymentId === 'pay-1' ? null : initial)
+  t.mock.method(Coupon, 'findByPk', async () => ({ isActive: false }))
+  t.mock.method(Refund, 'findOrCreate', async () => [{ id: 'refund-1' }, true])
+  const result = await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
+  assert.equal(result.outcome, 'REFUND_PENDING')
+  assert.equal(current.cancellationReason, 'COUPON_INVALID')
+  assert.equal(initial.status, 'REFUND_PENDING')
+})
+
+test('webhook verifies the raw signature before payment lookup', async t => {
+  const lookup = t.mock.method(Payment, 'findOne', async () => { throw Error('unexpected lookup') })
+  await assert.rejects(service.handleWebhookService(webhook('payment.captured', providerPayment()), 'bad'), { statusCode: 400 })
+  assert.equal(lookup.mock.callCount(), 0)
+})
+
+test('captured webhook uses provider evidence and the same confirmation transition', async t => {
+  const current = order()
+  const initial = attempt()
+  mockTransaction(t)
+  t.mock.method(Payment, 'findOne', async query => {
+    if (query.where.razorpayPaymentId === 'pay-1') return null
+    return initial
   })
-  t.mock.method(Payment, 'findOne', async () => ({ status: 'PENDING', update }))
-  assert.deepEqual(await service.handleWebhookService(raw, signature(raw, process.env.RAZORPAY_WEBHOOK_SECRET)), { received: true })
-  assert.equal(update.mock.callCount(), 1)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(razorpay.payments, 'fetch', async () => providerPayment())
+  t.mock.method(Cart, 'findOne', async () => null)
+  const body = webhook('payment.captured', providerPayment())
+  assert.deepEqual(await service.handleWebhookService(body, sign(body, process.env.RAZORPAY_WEBHOOK_SECRET)), { received: true })
+  assert.equal(current.status, 'PLACED')
+  assert.equal(initial.status, 'PAID')
 })
 
-test('refund webhook converts paise to rupees and updates order status', async t => {
-  const raw = webhook('refund.processed', { id: 'refund-1', amount: 1250 })
-  const update = t.mock.fn(async values => {
-    assert.equal(values.status, 'REFUNDED')
-    assert.equal(values.refundId, 'refund-1')
-    assert.equal(values.refundAmt, 12.5)
-  })
-  t.mock.method(Payment, 'findOne', async () => ({ orderId: 'order-1', update }))
-  t.mock.method(sequelize, 'transaction', async callback => callback({}))
-  const orderUpdate = t.mock.method(Order, 'update', async values => { assert.equal(values.status, 'REFUNDED') })
-  assert.deepEqual(await service.handleWebhookService(raw, signature(raw, process.env.RAZORPAY_WEBHOOK_SECRET)), { received: true })
-  assert.equal(update.mock.callCount(), 1)
-  assert.equal(orderUpdate.mock.callCount(), 1)
+test('failed attempt cannot downgrade an already paid attempt', async t => {
+  const current = order({ status: 'PLACED' })
+  const paid = attempt({ status: 'PAID', razorpayPaymentId: 'pay-1' })
+  mockTransaction(t)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(Payment, 'findOne', async query =>
+    query.where.razorpayPaymentId === 'pay-1' ? paid : attempt())
+  t.mock.method(razorpay.orders, 'fetchPayments', async () => ({ count: 0, items: [] }))
+  const body = webhook('payment.failed', { id: 'pay-1', order_id: 'rzp-order-1' })
+  await service.handleWebhookService(body, sign(body, process.env.RAZORPAY_WEBHOOK_SECRET))
+  assert.equal(paid.status, 'PAID')
+  assert.equal(current.status, 'PLACED')
 })
 
-test('webhook controller requires a signature', async t => {
-  const find = t.mock.method(Payment, 'findOne', async () => { throw new Error('unexpected query') })
-  const res = response()
-  await controller.razorpayWebhook({ headers: {}, body: Buffer.from('{}') }, res)
-  assert.equal(res.statusCode, 400)
-  assert.equal(find.mock.callCount(), 0)
+test('processed refund on a cancelled order leaves the order cancelled', async t => {
+  const current = order({ status: 'CANCELLED' })
+  const captured = attempt({ status: 'REFUND_PENDING', razorpayPaymentId: 'pay-1' })
+  mockTransaction(t)
+  t.mock.method(Payment, 'findOne', async () => captured)
+  t.mock.method(Payment, 'findByPk', async () => captured)
+  t.mock.method(Order, 'findByPk', async () => current)
+  t.mock.method(Refund, 'findOne', async () => null)
+  const refund = { id: 'refund-1', paymentId: captured.id, amount: captured.amount, status: 'PENDING',
+    async update(values) { Object.assign(this, values) } }
+  t.mock.method(Refund, 'findOrCreate', async () => [refund, true])
+  t.mock.method(Refund, 'findByPk', async () => refund)
+  const body = webhook('refund.processed', { id: 'rfnd-1', payment_id: 'pay-1', amount: 19050 })
+  await service.handleWebhookService(body, sign(body, process.env.RAZORPAY_WEBHOOK_SECRET))
+  assert.equal(captured.status, 'REFUNDED')
+  assert.equal(current.status, 'CANCELLED')
+})
+
+test('payment and refund models keep provider IDs unique', () => {
+  assert.ok(Payment.options.indexes.some(index => index.unique && index.fields.includes('razorpay_payment_id')))
+  assert.equal(Refund.rawAttributes.razorpayRefundId.unique, true)
+  assert.equal(Refund.rawAttributes.operationKey.unique, true)
 })

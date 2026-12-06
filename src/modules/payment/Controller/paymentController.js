@@ -1,21 +1,21 @@
-import { createPaymentOrderService,verifyPaymentService,handleWebhookService } from "../Service/paymentService.js"
+import { verifyPaymentService, handleWebhookService } from "../Service/paymentService.js"
+import { releaseRetryPayment, retryPayment } from '../Service/paymentRecovery.js'
 
 
-export const createPaymentOrder = async (req,res)=>{
-const {orderId} = req.params
-const data = await createPaymentOrderService(req.user.id,orderId)
-res.json({ 
-    success:true,
-    message:"Razorpay order created",
-    data,
-})
+export const retryPaymentController = async (req, res) => {
+  const data = await retryPayment(req.user.id, req.params.orderId)
+  res.json({ success: true, data })
+}
+export const releaseRetryPaymentController = async (req, res) => {
+  const data = await releaseRetryPayment(req.user.id, req.params.orderId, req.body.retryLeaseUntil)
+  res.json({ success: true, data })
 }
 export const verifyPayment = async (req,res)=>{
 const {orderId,razorpayOrderId, razorpayPaymentId, razorpaySignature}= req.body
     const order = await verifyPaymentService(req.user.id,{orderId,razorpayOrderId,razorpayPaymentId,razorpaySignature});
     res.json({
         success:true,
-        message:'Pament verified successfully',
+        message:'Payment verified successfully',
         data:order
     })
 }
@@ -23,7 +23,6 @@ export const razorpayWebhook = async(req,res)=>{
 
     const signature = req.headers['x-razorpay-signature']
     const rawBody = req.body
-    console.log(rawBody)
     if(!signature){
         return res.status(400).json({
             success:false,

@@ -60,7 +60,8 @@ function mockValidCheckout(t) {
 
 test('order routes require authentication for placement and details, with a tracking route', () => {
   for (const [method, path, layers] of [
-    ['post', '/place-order', 2], ['get', '/:orderId', 2], ['get', '/track/:orderId', 1],
+    ['post', '/place-order', 2], ['get', '/:orderId', 2], ['get', '/track/:orderId', 2],
+    ['post', '/my/:orderId/cancel', 2],
   ]) {
     const route = router.stack.find(layer => layer.route?.path === path && layer.route.methods[method])?.route
     assert.ok(route, `${method.toUpperCase()} ${path} missing`)
@@ -93,7 +94,7 @@ test('idempotent COD placement returns the existing order without recreating it'
 })
 
 test('idempotent Razorpay placement reuses the saved gateway order', async t => {
-  const existing = { id: 'order-1', totalAmt: '190.50', payment: { razorpayOrderId: 'rzp-order-1' } }
+  const existing = { id: 'order-1', totalAmt: '190.50', payments: [{ razorpayOrderId: 'rzp-order-1' }] }
   t.mock.method(Order, 'findOne', async () => existing)
   const create = t.mock.method(razorpay.orders, 'create', async () => { throw new Error('unexpected gateway call') })
   const result = await service.payandplaceOrderService('user-1', options('RAZORPAY'))
@@ -215,10 +216,15 @@ test('Razorpay placement uses paise and leaves cart items until payment succeeds
 test('order details are scoped to the user and missing orders return 404', async t => {
   const find = t.mock.method(Order, 'findOne', async query => {
     assert.deepEqual(query.where, { id: 'order-1', userId: 'user-1' })
-    assert.deepEqual(query.include.map(entry => entry.as), ['items', 'payment', 'address'])
-    return { id: 'order-1' }
+    if (query.include) {
+      assert.deepEqual(query.include.map(entry => entry.as), ['items', 'payments', 'address'])
+      return { id: 'order-1', status: 'PLACED', payments: [{ method: 'COD', status: 'PENDING' }] }
+    }
+    return { id: 'order-1', status: 'PLACED' }
   })
-  assert.deepEqual(await service.getOrderDetailsService('user-1', { orderId: 'order-1' }), { id: 'order-1' })
+  const details = await service.getOrderDetailsService('user-1', { orderId: 'order-1' })
+  assert.equal(details.id, 'order-1')
+  assert.equal(details.paymentMethod, 'COD')
   find.mock.restore()
   t.mock.method(Order, 'findOne', async () => null)
   await assert.rejects(service.getOrderDetailsService('user-1', { orderId: 'order-1' }), { statusCode: 404 })

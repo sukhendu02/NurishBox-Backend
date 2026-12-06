@@ -6,6 +6,7 @@ process.env.DATABASE_URL ||= 'postgres://test:test@localhost:5432/nurishbox_test
 
 const { default: Order } = await import('../../../src/models/order.js')
 const { default: OrderItem } = await import('../../../src/models/orderItem.js')
+const { default: Payment } = await import('../../../src/models/payment.js')
 const service = await import('../../../src/kitchenModule/kitchenOrders/service/order.service.js')
 const { default: router } = await import('../../../src/kitchenModule/kitchenOrders/route/order.route.js')
 
@@ -57,6 +58,7 @@ test('status transitions follow the kitchen flow and set a timestamp', async t =
   const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'CONFIRMED',
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
   await assert.rejects(service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'DELIVERED'), { statusCode: 400 })
   const result = await service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'PREPARING')
   assert.equal(result.status, 'PREPARING')
@@ -74,6 +76,7 @@ for (const [from, to, timestamp] of [
     const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: from,
       async update(values) { Object.assign(this, values) } }
     t.mock.method(Order, 'findByPk', async () => row)
+    t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
     const result = await service.updateKitchenOrderStatusService('kitchen-1', 'order-1', to)
     assert.equal(result.status, to)
     assert.ok(row[timestamp] instanceof Date)
@@ -115,10 +118,33 @@ test('cancellation records reason and kitchen actor', async t => {
   const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PREPARING',
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
   const result = await service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OUT_OF_STOCK')
   assert.equal(result.status, 'CANCELLED')
   assert.equal(row.cancelledBy, 'KITCHEN')
   assert.equal(result.cancellationReason, 'OUT_OF_STOCK')
+})
+
+test('stale kitchen status writes cannot reopen a customer-cancelled order', async t => {
+  const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PREPARING' }
+  t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Order, 'update', async (_values, options) => {
+    assert.equal(options.where.status, 'PREPARING')
+    return [0]
+  })
+  await assert.rejects(service.updateKitchenOrderStatusService('kitchen-1', 'order-1', 'PREPARED'),
+    { statusCode: 409, code: 'ORDER_STATUS_CHANGED' })
+})
+
+test('stale kitchen cancellation cannot replace a customer cancellation', async t => {
+  const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PREPARING' }
+  t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Order, 'update', async (_values, options) => {
+    assert.equal(options.where.status, 'PREPARING')
+    return [0]
+  })
+  await assert.rejects(service.cancelKitchenOrderService('kitchen-1', 'order-1', 'OTHER'),
+    { statusCode: 409, code: 'ORDER_STATUS_CHANGED' })
 })
 
 test('all-orders search constructs filters and attaches items without breaking pagination', async t => {
@@ -134,8 +160,13 @@ test('all-orders search constructs filters and attaches items without breaking p
     assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
     return [{ orderId: 'order-1', quantity: 2, productName: 'Bowl' }]
   })
+  t.mock.method(Payment, 'findAll', async query => {
+    assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
+    return [{ orderId: 'order-1', method: 'COD', status: 'PENDING' }]
+  })
   const result = await service.getAllKitchenOrdersService('kitchen-1', { search: 'Asha', page: 2, limit: 5 })
   assert.equal(result.orders[0].itemsSummary, '2x Bowl')
+  assert.equal(result.orders[0].payment.method, 'COD')
   assert.equal(result.pagination.totalPages, 2)
 })
 
@@ -144,7 +175,8 @@ test('all-orders filters status, payment, dates, and sort without loading items 
     assert.deepEqual(query.where.status[Op.in], ['PLACED', 'CONFIRMED'])
     assert.ok(query.where.createdAt[Op.gte] instanceof Date)
     assert.ok(query.where.createdAt[Op.lte] instanceof Date)
-    assert.equal(query.include.find(entry => entry.as === 'payment').where.method, 'COD')
+    assert.match(query.where[Op.and][0].val, /EXISTS .*p\.method = 'COD'/)
+    assert.equal(query.include.some(entry => entry.as === 'payment'), false)
     assert.deepEqual(query.order, [['orderNumber', 'DESC']])
     return { rows: [], count: 0 }
   })

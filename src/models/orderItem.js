@@ -64,6 +64,7 @@ const OrderItem = sequelize.define(
 OrderItem.associate = (models) => {
   OrderItem.belongsTo(models.Order,   { foreignKey: 'orderId',   as: 'order'   })
   OrderItem.belongsTo(models.Product, { foreignKey: 'productId', as: 'product' })
+  OrderItem.hasOne(models.ProductReview, { foreignKey: 'order_item_id', as: 'review' })
 }
 
 export default OrderItem
