@@ -112,7 +112,11 @@ test('going offline is blocked by active deliveries', async t => {
     assert.deepEqual(query.where.status[Op.in], ['ASSIGNED', 'PICKED_UP'])
     return 1
   })
-  await assert.rejects(service.toggleDriverStatusServer('driver-1', false), { statusCode: 409 })
+  await assert.rejects(service.toggleDriverStatusServer('driver-1', false), {
+    statusCode: 409,
+    code: 'CONFLICT',
+    message: 'Complete your active orders before going offline',
+  })
 })
 
 test('logout clears device data and invalidates the session version', async t => {

@@ -76,6 +76,7 @@ export const cancelOrderService = async (userId, orderId) => {
     await CouponRedemption.update({ status: 'VOIDED' }, {
       where: { orderId: order.id, status: 'ACTIVE' }, transaction,
     })
+
     if (delivery && delivery.status !== 'CANCELLED') {
       const fromStatus = delivery.status
       await delivery.update({ status: 'CANCELLED', cancelReason: 'Order cancelled by customer',
