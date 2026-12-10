@@ -38,9 +38,18 @@ const app = express();
 app.set("trust proxy", 1);
 
 // Enable CORS
+const localExpoOrigin = /^http:\/\/(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}):8081$/;
+const allowedOrigins = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://localhost:8081",
+  process.env.FRONTEND_URL,
+  process.env.KITCHEN_FRONTEND_URL,
+].filter(Boolean);
+
 app.use(cors({
-  origin: ["http://localhost:5173", "http://localhost:5174", "http://localhost:8081", process.env.FRONTEND_URL, process.env.KITCHEN_FRONTEND_URL], // ← your Vite frontend exact URL
-  credentials: true,                // ← required because frontend uses withCredentials: true
+  origin: process.env.NODE_ENV === "production" ? allowedOrigins : [...allowedOrigins, localExpoOrigin],
+  credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "x-idempotency-key", "x-address-id"],
 }));

@@ -33,8 +33,8 @@ export const ForbiddenError = (msg = "You don't have permission") =>
 export const BadRequestError = (msg, details = null) =>
   new AppError(msg, 400, "BAD_REQUEST", details);
 
-export const ConflictError = (resource = "Resource") =>
-  new AppError(`${resource} already exists`, 409, "CONFLICT");
+export const ConflictError = (message = "Resource conflict") =>
+  new AppError(message, 409, "CONFLICT");
 
 export const UnprocessableError = (msg, details = null) =>
   new AppError(msg, 422, "UNPROCESSABLE", details);
