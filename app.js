@@ -17,6 +17,8 @@ import { errorHandler, notFoundHandler } from "./src/middleware/ErrorHandler.js"
 import { sessionMiddleware } from "./src/middleware/sessionMiddleware.js";
 import cookieParser from "cookie-parser";
 import webhookRoute from "./src/modules/payment/Route/webhookRoute.js"
+import { rateLimitMiddleware } from "./src/insfrastrucure/rate-limit/index.js"
+import { BULL_BOARD_PATH, localOnly, bullBoardMiddleware } from './src/insfrastrucure/bullmq/bull-board.js'
 
 
 // KITCHEN IMPORTS 
@@ -30,6 +32,7 @@ import kitchenReports from "./src/kitchenModule/kitchenReport/route/report.route
 // DRIVER IMPORTS
 import driverAuth from "./src/driverModule/auth/route/driverauth.route.js"
 import driverOrder from './src/driverModule/order/route/driverOrder.route.js'
+import driverNotifications from './src/driverModule/notification/route/driverNotification.route.js'
 
 
 const app = express();
@@ -54,6 +57,17 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "x-idempotency-key", "x-address-id"],
 }));
 
+// OTP phone policies need the JSON body before the shared limiter runs.
+app.use([
+  '/api/v1/auth/send-otp',
+  '/api/v1/auth/verify-otp',
+  '/api/v1/driver/auth/send-otp',
+  '/api/v1/driver/auth/verify-otp',
+], express.json());
+
+// One middleware applies the central policies; webhook and SSE exceptions
+// are defined in rate-limit.policies.js.
+app.use('/api/v1', rateLimitMiddleware);
 
 app.use("/api/v1/webhook", webhookRoute)
 
@@ -63,6 +77,11 @@ app.use("/api/v1/webhook", webhookRoute)
 if (process.env.NODE_ENV !== "production") {
   app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
   app.get("/api-docs.json", (req, res) => res.json(swaggerSpec));
+}
+
+// Development queue monitor; the gate applies to its HTML, assets, and API.
+if (process.env.NODE_ENV === 'development') {
+  app.use(BULL_BOARD_PATH, localOnly, bullBoardMiddleware)
 }
 
 // Body parser
@@ -103,6 +122,7 @@ app.use("/api/v1/kitchen/reports", kitchenReports);
 app.use("/api/v1/driver/auth", driverAuth);
 
 app.use("/api/v1/driver/order", driverOrder);
+app.use("/api/v1/driver/notifications", driverNotifications);
 
 
 

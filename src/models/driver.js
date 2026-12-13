@@ -36,6 +36,8 @@ const Driver = sequelize.define(
     vehicleNumber: DataTypes.STRING(20),
     currentDeviceId: DataTypes.STRING(100),
     fcmToken: DataTypes.TEXT,
+    fcmSessionVersion: DataTypes.INTEGER,
+    fcmTokenUpdatedAt: DataTypes.DATE,
     sessionVersion: {
          type: DataTypes.INTEGER,
           allowNull: false,

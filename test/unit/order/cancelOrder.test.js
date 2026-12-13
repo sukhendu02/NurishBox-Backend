@@ -12,6 +12,7 @@ const { default: Payment } = await import('../../../src/models/payment.js')
 const { default: Refund } = await import('../../../src/models/refund.js')
 const { default: Delivery } = await import('../../../src/models/delivery.js')
 const { default: DeliveryStatusLog } = await import('../../../src/models/deliveryStatusLog.js')
+const { default: NotificationOutbox } = await import('../../../src/models/notificationOutbox.js')
 const { default: CouponRedemption } = await import('../../../src/models/couponRedemption.js')
 const { cancelOrderService } = await import('../../../src/modules/order/Service/cancelOrderService.js')
 const { cancelOrder } = await import('../../../src/modules/order/Controller/orderController.js')
@@ -24,7 +25,7 @@ function setup(t, { status = 'PLACED', ageMs = 0, deliveryStatus = null, payment
   const payment = record({ id: 'payment-1', method: paymentMethod,
     status: paymentMethod === 'COD' ? 'PENDING' : 'PAID',
     amount: '120.00', razorpayPaymentId: paymentMethod === 'COD' ? null : 'pay_1' })
-  const delivery = deliveryStatus ? record({ id: 'delivery-1', status: deliveryStatus, version: 2 }) : null
+  const delivery = deliveryStatus ? record({ id: 'delivery-1', driverId: 'driver-1', status: deliveryStatus, version: 2 }) : null
   const tx = { LOCK: { UPDATE: 'UPDATE' } }
   t.mock.method(sequelize, 'transaction', callback => callback(tx))
   t.mock.method(Order, 'findOne', async options => {
@@ -35,11 +36,12 @@ function setup(t, { status = 'PLACED', ageMs = 0, deliveryStatus = null, payment
   t.mock.method(Payment, 'findAll', async () => [payment])
   const voidCoupon = t.mock.method(CouponRedemption, 'update', async () => [1])
   const logDelivery = t.mock.method(DeliveryStatusLog, 'create', async () => ({}))
-  return { order, payment, delivery, voidCoupon, logDelivery }
+  const event = t.mock.method(NotificationOutbox, 'create', async () => ({}))
+  return { order, payment, delivery, voidCoupon, logDelivery, event }
 }
 
 test('customer can cancel a preparing COD order after driver acceptance', async t => {
-  const { order, payment, delivery, voidCoupon, logDelivery } = setup(t,
+  const { order, payment, delivery, voidCoupon, logDelivery, event } = setup(t,
     { status: 'PREPARING', ageMs: 30_000, deliveryStatus: 'ASSIGNED' })
   const result = await cancelOrderService('user-1', 'order-1')
   assert.equal(result.status, 'CANCELLED')
@@ -52,6 +54,12 @@ test('customer can cancel a preparing COD order after driver acceptance', async 
   assert.equal(delivery.version, 3)
   assert.equal(voidCoupon.mock.callCount(), 1)
   assert.equal(logDelivery.mock.callCount(), 1)
+  assert.equal(event.mock.callCount(), 1)
+  const [values, options] = event.mock.calls[0].arguments
+  assert.equal(values.eventType, 'ORDER_CANCELLED')
+  assert.deepEqual(values.payload, { driverId: 'driver-1', orderId: 'order-1', deliveryId: 'delivery-1' })
+  assert.equal(values.dedupeKey, 'order-cancelled:order-1:driver-1')
+  assert.ok(options.transaction)
 })
 
 test('cancellation uses the placedAt window and rejects after 120 seconds', async t => {
@@ -63,11 +71,12 @@ test('cancellation uses the placedAt window and rejects after 120 seconds', asyn
 })
 
 test('pickup blocks cancellation even within the window', async t => {
-  const { order, delivery } = setup(t, { ageMs: 10_000, deliveryStatus: 'PICKED_UP' })
+  const { order, delivery, event } = setup(t, { ageMs: 10_000, deliveryStatus: 'PICKED_UP' })
   await assert.rejects(cancelOrderService('user-1', 'order-1'),
     { statusCode: 409, code: 'ORDER_ALREADY_PICKED_UP' })
   assert.equal(order.status, 'PLACED')
   assert.equal(delivery.status, 'PICKED_UP')
+  assert.equal(event.mock.callCount(), 0)
 })
 
 test('another customer cannot cancel the order', async t => {
@@ -77,12 +86,20 @@ test('another customer cannot cancel the order', async t => {
 })
 
 test('repeating a successful cancellation is idempotent', async t => {
-  const { order, voidCoupon } = setup(t)
+  const { order, voidCoupon, event } = setup(t, { deliveryStatus: 'ASSIGNED' })
   await cancelOrderService('user-1', 'order-1')
   const result = await cancelOrderService('user-1', 'order-1')
   assert.equal(result.alreadyCancelled, true)
   assert.equal(voidCoupon.mock.callCount(), 1)
   assert.equal(order.status, 'CANCELLED')
+  assert.equal(event.mock.callCount(), 1)
+})
+
+test('cancelling an unassigned order creates no driver notification', async t => {
+  const { delivery, event } = setup(t, { deliveryStatus: 'AVAILABLE' })
+  await cancelOrderService('user-1', 'order-1')
+  assert.equal(delivery.status, 'CANCELLED')
+  assert.equal(event.mock.callCount(), 0)
 })
 
 test('paid online cancellation creates one durable refund intent', async t => {

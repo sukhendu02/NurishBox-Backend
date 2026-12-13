@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import dotenv from 'dotenv'
 import { Sequelize } from 'sequelize'
+import { closeRateLimitService } from '../../../src/insfrastrucure/rate-limit/index.js'
 
 test('customer cancellation persists COD, delivery, coupon, and online refund flows through HTTP', async t => {
   dotenv.config()
@@ -23,11 +24,16 @@ test('customer cancellation persists COD, delivery, coupon, and online refund fl
     process.env.RAZORPAY_KEY_ID = 'rzp_test_cancel_flow'
     process.env.RAZORPAY_KEY_SECRET = 'cancel-flow-test-secret'
     process.env.JWT_ACCESS_SECRET = 'cancel-flow-test-jwt'
+    process.env.PUSH_ENABLED = 'false'
 
     const db = await import('../../../src/Config/database.js')
     sequelize = db.sequelize
     await db.connectDB()
     await sequelize.sync()
+    // sync() does not apply the migration's outbox dedupe index.
+    await sequelize.getQueryInterface().addIndex('notification_outbox', ['dedupe_key'], {
+      name: 'notification_outbox_dedupe_unique_test', unique: true,
+    })
 
     const { default: app } = await import('../../../app.js')
     const { default: Order } = await import('../../../src/models/order.js')
@@ -35,6 +41,10 @@ test('customer cancellation persists COD, delivery, coupon, and online refund fl
     const { default: Refund } = await import('../../../src/models/refund.js')
     const { default: Delivery } = await import('../../../src/models/delivery.js')
     const { default: DeliveryStatusLog } = await import('../../../src/models/deliveryStatusLog.js')
+    const { default: NotificationOutbox } = await import('../../../src/models/notificationOutbox.js')
+    const { default: DriverNotification } = await import('../../../src/models/driverNotification.js')
+    const { processNotificationEvent } = await import('../../../src/driverModule/notification/worker/processNotificationEvent.js')
+    const { cancelKitchenOrderService } = await import('../../../src/kitchenModule/kitchenOrders/service/order.service.js')
     const { default: Coupon } = await import('../../../src/models/coupon.js')
     const { default: CouponRedemption } = await import('../../../src/models/couponRedemption.js')
     const { default: Kitchen } = await import('../../../src/models/kitchen.js')
@@ -120,10 +130,17 @@ test('customer cancellation persists COD, delivery, coupon, and online refund fl
     assert.equal((await Payment.findByPk(cod.payment.id)).status, 'CANCELLED')
     assert.equal((await Delivery.findByPk(cod.delivery.id)).status, 'CANCELLED')
     assert.equal(await DeliveryStatusLog.count({ where: { deliveryId: cod.delivery.id, toStatus: 'CANCELLED' } }), 1)
+    const cancelledEvent = await NotificationOutbox.findOne({ where: {
+      dedupeKey: `order-cancelled:${cod.order.id}:${driver.id}`,
+    } })
+    assert.ok(cancelledEvent)
+    await processNotificationEvent({ eventId: cancelledEvent.id })
+    assert.equal(await DriverNotification.count({ where: { driverId: driver.id, eventId: cancelledEvent.id } }), 1)
     assert.equal((await CouponRedemption.findOne({ where: { orderId: cod.order.id } })).status, 'VOIDED')
     const repeated = await request(`/order/my/${cod.order.id}/cancel`, token, 'POST')
     assert.equal(repeated.body.data.alreadyCancelled, true)
     assert.equal(await DeliveryStatusLog.count({ where: { deliveryId: cod.delivery.id, toStatus: 'CANCELLED' } }), 1)
+    assert.equal(await NotificationOutbox.count({ where: { dedupeKey: `order-cancelled:${cod.order.id}:${driver.id}` } }), 1)
     const listAfter = await request('/user/my-orders', token)
     assert.equal(listAfter.body.data.find(order => order.id === cod.order.id).canCancel, false)
 
@@ -131,11 +148,13 @@ test('customer cancellation persists COD, delivery, coupon, and online refund fl
     const expiredResult = await request(`/order/my/${expired.order.id}/cancel`, token, 'POST')
     assert.equal(expiredResult.body.error.code, 'CANCELLATION_WINDOW_EXPIRED')
     assert.equal((await Order.findByPk(expired.order.id)).status, 'PLACED')
+    assert.equal(await NotificationOutbox.count({ where: { dedupeKey: `order-cancelled:${expired.order.id}:${driver.id}` } }), 0)
 
     const picked = await createOrder({ status: 'PREPARED', deliveryStatus: 'PICKED_UP' })
     const pickedResult = await request(`/order/my/${picked.order.id}/cancel`, token, 'POST')
     assert.equal(pickedResult.body.error.code, 'ORDER_ALREADY_PICKED_UP')
     assert.equal((await Order.findByPk(picked.order.id)).status, 'PREPARED')
+    assert.equal(await NotificationOutbox.count({ where: { dedupeKey: `order-cancelled:${picked.order.id}:${driver.id}` } }), 0)
     assert.equal((await request('/user/my-orders', token)).body.data.find(order => order.id === picked.order.id).canCancel, false)
 
     const online = await createOrder({ method: 'RAZORPAY' })
@@ -143,6 +162,7 @@ test('customer cancellation persists COD, delivery, coupon, and online refund fl
     assert.equal(onlineResult.status, 200)
     assert.equal(onlineResult.body.data.refundStatus, 'REFUNDED')
     assert.equal((await Order.findByPk(online.order.id)).status, 'CANCELLED')
+    assert.equal(await NotificationOutbox.count({ where: { dedupeKey: `order-cancelled:${online.order.id}:${driver.id}` } }), 0)
     assert.equal((await Payment.findByPk(online.payment.id)).status, 'REFUNDED')
     assert.equal((await Refund.findOne({ where: { paymentId: online.payment.id } })).status, 'PROCESSED')
 
@@ -157,8 +177,37 @@ test('customer cancellation persists COD, delivery, coupon, and online refund fl
     await recoverRefundsForOrder(pending.order.id)
     assert.equal((await Payment.findByPk(pending.payment.id)).status, 'REFUNDED')
     assert.equal((await Order.findByPk(pending.order.id)).status, 'CANCELLED')
+
+    const kitchenAssigned = await createOrder({ status: 'PREPARING', deliveryStatus: 'ASSIGNED' })
+    const kitchenDedupeKey = `order-cancelled:${kitchenAssigned.order.id}:${driver.id}`
+    await NotificationOutbox.create({ eventType: 'ORDER_CANCELLED', payload: { driverId: driver.id,
+      orderId: kitchenAssigned.order.id, deliveryId: kitchenAssigned.delivery.id }, dedupeKey: kitchenDedupeKey })
+    await assert.rejects(cancelKitchenOrderService(kitchen.id, kitchenAssigned.order.id, 'OUT_OF_STOCK'),
+      { name: 'SequelizeUniqueConstraintError' })
+    assert.equal((await Order.findByPk(kitchenAssigned.order.id)).status, 'PREPARING')
+    assert.equal((await Delivery.findByPk(kitchenAssigned.delivery.id)).status, 'ASSIGNED')
+    assert.equal(await DeliveryStatusLog.count({ where: { deliveryId: kitchenAssigned.delivery.id, toStatus: 'CANCELLED' } }), 0)
+    await NotificationOutbox.destroy({ where: { dedupeKey: kitchenDedupeKey } })
+
+    const kitchenCancelled = await cancelKitchenOrderService(kitchen.id, kitchenAssigned.order.id, 'OUT_OF_STOCK')
+    assert.equal(kitchenCancelled.status, 'CANCELLED')
+    assert.equal((await Delivery.findByPk(kitchenAssigned.delivery.id)).status, 'CANCELLED')
+    assert.equal(await DeliveryStatusLog.count({ where: { deliveryId: kitchenAssigned.delivery.id, toStatus: 'CANCELLED' } }), 1)
+    const kitchenEvent = await NotificationOutbox.findOne({ where: {
+      dedupeKey: `order-cancelled:${kitchenAssigned.order.id}:${driver.id}`,
+    } })
+    assert.ok(kitchenEvent)
+    await processNotificationEvent({ eventId: kitchenEvent.id })
+    assert.equal(await DriverNotification.count({ where: { driverId: driver.id, eventId: kitchenEvent.id } }), 1)
+    await assert.rejects(cancelKitchenOrderService(kitchen.id, kitchenAssigned.order.id, 'OUT_OF_STOCK'), { statusCode: 400 })
+    assert.equal(await NotificationOutbox.count({ where: { dedupeKey: `order-cancelled:${kitchenAssigned.order.id}:${driver.id}` } }), 1)
+
+    const kitchenUnassigned = await createOrder({ status: 'PREPARING' })
+    await cancelKitchenOrderService(kitchen.id, kitchenUnassigned.order.id, 'OTHER')
+    assert.equal(await NotificationOutbox.count({ where: { dedupeKey: `order-cancelled:${kitchenUnassigned.order.id}:${driver.id}` } }), 0)
   } finally {
     if (server) await new Promise(resolve => server.close(resolve))
+    closeRateLimitService()
     if (sequelize) await sequelize.close()
     await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
     await admin.close()

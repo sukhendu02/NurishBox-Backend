@@ -1,90 +1,100 @@
-# Driver notifications: Phase 1 contract and trigger map
+# Driver notifications: implemented backend contract
 
-Status: **proposed contract, not implemented**. Inspected 10 December 2026. This file records the decisions needed before the notification infrastructure and producers are built. It changes no runtime behavior.
+Updated 12 December 2026. This document describes the routes and behavior currently implemented in `Server`. It is the handoff for the driver app.
 
-Source requirements: `D:\Downloads\BACKEND_NOTIFICATION_IMPLEMENTATION.md`.
+## 1. Before testing on a phone
 
-## 1. Current backend findings
+- The API server and background worker are separate processes: run `npm start` and `npm run worker` in separate terminals. PostgreSQL and Redis must be available.
+- The API currently listens on port `3000` from `Server/.env`. A physical phone must use the computer's Wi-Fi IP, for example `http://192.168.29.88:3000/api/v1/driver` on the current local network. `localhost` on the phone is the phone, not this computer. The IP may change.
+- Server push needs `FIREBASE_SERVICE_ACCOUNT_PATH` pointing to the server-side service account JSON and `PUSH_ENABLED=true` in the **worker** environment. Restart the worker after changing the flag. Keep the private key out of the app and Git.
+- **Expo Go cannot receive remote push in current Expo SDKs.** Install an Android development build with `expo-notifications` and the app's Firebase `google-services.json`. The Firebase Android app package must match the build. See [Expo's development build FAQ](https://docs.expo.dev/develop/development-builds/faq/) and [FCM setup](https://docs.expo.dev/push-notifications/fcm-credentials/).
+- The frontend must send a **native FCM token** from `Notifications.getDevicePushTokenAsync()`. An `ExpoPushToken` from `getExpoPushTokenAsync()` will not work with this backend's direct Firebase sender. See [Expo's FCM guide](https://docs.expo.dev/push-notifications/sending-notifications-custom/).
 
-| Area | Current behavior | Notification work |
-| --- | --- | --- |
-| Driver routes | Mounted at `/api/v1/driver/auth` and `/api/v1/driver/order` in `Server/app.js`. All protected routes use `driverAuth`. | Keep these prefixes. Mount the proposed inbox router at `/api/v1/driver/notifications` when implementation starts. |
-| Sessions and tokens | `driverAuth` checks JWT `sub` and `sv` against `drivers.session_version`; `SUSPENDED` and `INACTIVE` get 403. `drivers.fcm_token` exists. OTP login can set a token and increments session version; logout clears it. | Bind token ownership to the current session. Remove token echo and token logging from the login response before enabling push. Add an authenticated token refresh endpoint. Pending drivers can use the inbox and token route. |
-| Kitchen confirmation | `updateKitchenOrderStatusService` conditionally updates `PLACED → CONFIRMED` and `confirmedAt`; later transitions are `PREPARING` and `PREPARED`. | Write one `NEW_ORDER` outbox event in the same database transaction as the successful confirmation transition. A repeat or failed transition emits nothing. |
-| Driver availability | `CONFIRMED`, `PREPARING`, and `PREPARED` orders without any delivery row are open. Driver must be `ACTIVE`, online and mapped to the kitchen; capacity is 3 active deliveries. | Push targeting uses the same eligibility rules. The current list window defaults to 12,000 hours; alert eligibility is a separate 30-minute window from `confirmedAt`. Do not silently change the list window. |
-| Accept | `acceptOrderService` locks driver and order, checks mapping/capacity and existing delivery, then creates delivery and status log in one transaction. Kitchen cache is invalidated afterward. | Acceptance remains authoritative. An alert never creates a delivery; a stale alert cannot override a failed accept. |
-| Customer cancellation | `cancelOrderService` locks the order, can close an assigned delivery, and writes a status log in one transaction. | If an assigned driver is affected, add `ORDER_CANCELLED` outbox in that transaction. Do not create an inbox event for an unassigned order. |
-| Kitchen cancellation | `cancelKitchenOrderService` conditionally updates an order to `CANCELLED` but does not currently close an assigned delivery or use an explicit transaction. | Resolve delivery closure/log consistency and write the cancellation outbox event atomically. |
-| Other cancellation | Payment confirmation and payment recovery can cancel orders. Driver active-list reads can close stale deliveries. | Inspect each path during producer implementation. Avoid duplicate cancellation events through an event-specific dedupe key and a single authoritative closure path. |
-| Admin events | Driver/document/cash-deposit models exist, but no implemented admin approval, suspension, document rejection, cash deposit recording, assignment or reassignment endpoint was found in this backend. | Keep these event types in the contract; add producer hooks only when their originating transactions exist. |
-| Queue/push | No Redis, BullMQ or Firebase Admin dependency or shared queue was found. | Add separate API-safe producer and worker infrastructure in later phases. |
+## 2. Authentication and FCM token
 
-## 2. Event catalog
+API prefix: `/api/v1/driver`. All notification routes require `Authorization: Bearer <driver JWT>`. The server gets the driver ID from the JWT and current session; do not send a driver ID in requests. `PENDING` drivers may use the inbox and token route. `SUSPENDED` and `INACTIVE` drivers receive 403 from the auth middleware.
 
-| Type | Trigger | Recipient | Inbox | Android channel | Status here |
-| --- | --- | --- | --- | --- | --- |
-| `NEW_ORDER` | Successful kitchen `PLACED → CONFIRMED` | Each eligible driver mapped to that kitchen | No | `new_orders` | Implement first |
-| `ORDER_CANCELLED` | Committed cancellation closes a live `ASSIGNED`/`PICKED_UP` delivery | Assigned driver | Yes | `updates` | Customer path exists; kitchen/other paths need integration |
-| `ORDER_ASSIGNED` | Explicit admin assignment commits | New driver | Yes | `updates` | Future admin action |
-| `ORDER_REASSIGNED` | Explicit admin reassignment commits | Old and new drivers, with recipient-specific copy | Yes | `updates` | Future admin action |
-| `ACCOUNT_APPROVED` | Driver becomes `ACTIVE` | Affected driver | Yes | `updates` | Future admin action |
-| `ACCOUNT_SUSPENDED` | Driver becomes `SUSPENDED` | Affected driver | Yes | `updates` | Future admin action; push only if session/device ownership remains safe |
-| `DOCUMENT_REJECTED` | Driver document becomes `REJECTED` | Affected driver | Yes | `updates` | Future admin action |
-| `CASH_DEPOSIT_RECORDED` | Cash deposit transaction commits | Affected driver | Yes | `updates` | Future admin action |
-
-No event is emitted for a rolled-back action. `NEW_ORDER` is a transient alert; it is not stored in the inbox. All other events are persisted in the inbox even if push is disabled or the driver has no token.
-
-## 3. Proposed driver API
-
-These paths are **not live yet**. All require `Authorization: Bearer <driver JWT>` and derive the driver ID from `req.driver`, never from request input. Success bodies use the current driver style: top-level `success: true` with data fields. Errors should use the shared `{ success: false, error: { code, message }, timestamp }` handler; the existing authentication middleware currently returns a flat `{ success: false, code, message }` for token/session failures, so clients must support both.
-
-| Method and path | Request | Success | Main errors |
+| Route | Request | Response | Use |
 | --- | --- | --- | --- |
-| `PATCH /api/v1/driver/auth/me/fcm-token` | `{ "token": "native-fcm-token" }` to register, or `{ "token": null }` to clear | `200 { "success": true }`; never echo token | 400 invalid token, 401 stale session, 403 blocked account, 409 concurrent token transfer only if retry cannot resolve |
-| `GET /api/v1/driver/notifications` | `?limit=20&before=<opaque cursor>`; max 100 | `200 { "success": true, "items": [...], "nextCursor": null, "unreadCount": 0 }` | 400 invalid cursor/limit |
-| `GET /api/v1/driver/notifications/unread-count` | None | `200 { "success": true, "unreadCount": 0 }` | Auth errors |
-| `POST /api/v1/driver/notifications/read` | Exactly one of `{ "ids": ["uuid"] }` (bounded, deduplicated) or `{ "all": true }` | `200 { "success": true, "unreadCount": 0 }` | 400 malformed selection |
-| `DELETE /api/v1/driver/notifications` | None | `204` empty body | Auth errors |
+| `POST /auth/verify-otp` | `{ "mobile": "...", "otp": "...", "deviceId": "...", "fcmToken": "native-token" }` | `200 { "success": true, "message": "Login success", "result": { "token": "driver-jwt", "driver": { ... } } }` | `fcmToken` is optional. Login starts a new single-device session and binds the supplied token to it. The response never returns the FCM token. |
+| `PATCH /auth/me/fcm-token` | `{ "token": "native-token" }` or `{ "token": null }` | `200 { "success": true }` | Register a token after login, refresh it when FCM rotates it, or clear it. This is the preferred route if the token is not ready at OTP login. |
+| `POST /auth/logout` | Bearer JWT | `200 { "success": true, "message": "Logged out successfully" }` | Clears the bound FCM token and ends the session if logout succeeds. Logout can return 409 while active deliveries remain. |
 
-Inbox item:
+The token must be a nonempty string with no leading or trailing whitespace and at most 2048 UTF-8 bytes. Do not send a token obtained for a different Firebase Android app. A new login invalidates that driver's previous JWT session and replaces its token binding. The worker checks that the token still belongs to the current `sessionVersion` before sending. If FCM reports a token as unregistered, the worker clears it only if the same driver and session still own that exact token.
+
+**Frontend order:** request notification permission, create Android channels `new_orders` and `updates`, obtain the native token, log in, then register/update the token. Repeat token registration when the app starts with a valid session or when the token changes. Never log the token.
+
+## 3. Inbox API
+
+The paths below are relative to `/api/v1/driver` and require the Bearer JWT. They return only the authenticated driver's data. `NEW_ORDER` is a temporary push alert and **does not appear in the inbox**.
+
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `GET /notifications?limit=20&before=<cursor>` | `limit` optional, integer 1–100, default 20. `before` optional; use the exact `nextCursor` from the previous page. | `200 { "success": true, "items": [...], "nextCursor": null, "unreadCount": 0 }` |
+| `GET /notifications/unread-count` | No body. | `200 { "success": true, "unreadCount": 0 }` |
+| `POST /notifications/read` | Exactly one of `{ "ids": ["notification-uuid"] }` (1–100 IDs) or `{ "all": true }`. | `200 { "success": true, "unreadCount": 0 }` |
+| `DELETE /notifications` | No body. | `204` with no body. |
+
+Example inbox item:
 
 ```json
 {
-  "id": "notification-uuid",
+  "id": "c87dfa52-3901-4e15-9711-71e7bc43e79a",
   "type": "ORDER_CANCELLED",
   "title": "Order update",
   "body": "An assigned order was cancelled.",
-  "data": { "type": "ORDER_CANCELLED", "orderId": "order-uuid", "deliveryId": "delivery-uuid" },
+  "data": {
+    "type": "ORDER_CANCELLED",
+    "eventId": "eb4794ea-7b82-4095-8cbb-84d348195334",
+    "notificationId": "c87dfa52-3901-4e15-9711-71e7bc43e79a",
+    "orderId": "748df1d6-3a91-44fb-9b95-d43a70772586",
+    "deliveryId": "f5c96c88-c6e7-4890-a8e8-bf1048ea364f"
+  },
   "readAt": null,
-  "createdAt": "2026-12-10T08:00:00.000Z"
+  "createdAt": "2026-12-12T10:00:00.000Z"
 }
 ```
 
-List order is `createdAt DESC, id DESC`. `before` is an opaque, validated encoding of that pair. Read and clear affect only the authenticated driver's rows. Mark read is idempotent. Clear removes inbox rows but **must not** remove the independent dedupe marker, so replay cannot recreate old entries.
+Items are ordered by `createdAt DESC, id DESC`. `readAt` is an ISO timestamp or `null`. `unreadCount` counts all unread items, not just the current page. `nextCursor: null` means there are no more pages. Mark-read is idempotent and ignores IDs owned by other drivers. Clearing deletes inbox rows only; a replay cannot recreate cleared items.
 
-## 4. Push payload and recipient rules
+## 4. Push event behavior
 
-- Android uses **direct native FCM registration tokens**, not Expo push tokens. The frontend must create channels `new_orders` and `updates` with matching IDs.
-- Send Firebase `notification` plus string-only `data`. Example `NEW_ORDER` data: `{ "type": "NEW_ORDER", "eventId": "recipient-event-uuid", "orderId": "order-uuid" }`. Persisted events also include `notificationId`; add `deliveryId` where applicable. Route by `type` and IDs after an authenticated API fetch. Never accept a URL from a payload.
-- Use generic title/body. Never include customer name, address, phone, payment details, credentials, or token in push payloads or logs.
-- A `NEW_ORDER` recipient is `ACTIVE`, online, mapped to the order kitchen, below three active deliveries, and bound to a valid current-session token. The order must be `CONFIRMED`/`PREPARING`/`PREPARED`, have no delivery row, and be within 30 minutes of `confirmedAt`. Check again immediately before send. No eligible recipient is not a permanent failure; retry bounded discovery until expiry.
-- `NEW_ORDER` TTL is at most 120 seconds and no later than remaining order-alert eligibility. Use high priority only for this time-sensitive alert. Updates use normal priority. Suppress expired alerts.
-- Outbox and inbox effects are durable and idempotent. FCM acceptance is not proof that the device displayed an alert. Ambiguous network outcomes can cause duplicate device alerts, so the app should dedupe by `eventId` where possible.
-- `PUSH_ENABLED=false` suppresses external sends while preserving business changes and persistent inbox events. Re-enabling must not replay stale alerts.
+| Event | Implemented producer | Recipient and destination | Android channel |
+| --- | --- | --- | --- |
+| `NEW_ORDER` | Kitchen changes an order from `PLACED` to `CONFIRMED`. The outbox event commits with that status change. | Eligible active, online drivers mapped to the kitchen, with a token bound to the current session, fewer than three active deliveries, and an untaken order within 30 minutes of confirmation. Temporary push alert only; no inbox row. | `new_orders` |
+| `ORDER_CANCELLED` | Customer or kitchen cancellation closes an `ASSIGNED` delivery. The outbox event commits with the order change, delivery closure, and status log. | That assigned driver. Persistent inbox item is created even with no token or push disabled; push is attempted only when enabled and a current token exists. | `updates` |
 
-## 5. Token and session rules
+Failed or repeated cancellation, an unassigned order, and an already picked-up delivery do not produce a new cancellation event. The worker rechecks the order and driver before sending `NEW_ORDER`; accepting or cancelling the order can make an alert stale. An alert never assigns an order. The driver must still call the normal accept API, which enforces availability.
 
-Token registration validates a bounded, nonempty opaque string or `null`, takes the authenticated current session version, and atomically transfers a token from any former owner. Logout, replacement login and revocation clear only the matching session's token. A stale request racing logout must fail. Invalid-token cleanup must compare both the stored token and session to the failed attempt; an old failure must not erase a newly registered token. Suspension push is suppressed unless the intended device can still be proven to own that token safely.
+The worker understands generic inbox templates for `ORDER_ASSIGNED`, `ORDER_REASSIGNED`, `ACCOUNT_APPROVED`, `ACCOUNT_SUSPENDED`, `DOCUMENT_REJECTED`, and `CASH_DEPOSIT_RECORDED`, but **no business action currently produces those events**. The frontend should support their `type` values without expecting them yet.
 
-## 6. Implementation handoff and gates
+## 5. FCM payload and app behavior
 
-1. Add env validation, Redis/BullMQ/Firebase setup, worker entrypoint and test-push tooling with push disabled by default.
-2. Add reversible notification migrations/models, including token uniqueness/session binding and durable inbox/push dedupe.
-3. Implement the driver endpoints above and session/token race tests.
-4. Implement outbox relay, durable worker attempts, retry/lease recovery and metrics.
-5. Integrate the `NEW_ORDER` producer into the kitchen confirmation transaction; then integrate cancellation paths. Add admin producers only with their real transaction implementations.
-6. Test rollback, concurrency, expiry, no-token/offline drivers, Redis/FCM failure, inbox ownership and replay. Verify one push on a real Android development device before enabling production push.
+Firebase sends both a visible `notification` (`title`, `body`) and string-only `data`. The payload contains IDs and event type; it contains no customer name, phone, address, payment details, or URL.
 
-**Files outside `Server/src/driverModule` required in later phases:** `Server/app.js` (new router mount), `Server/package.json`/lockfile (dependencies and worker script), database config/migrations/models, kitchen confirmation and cancellation services, customer/payment cancellation services, and possibly the shared auth/error middleware. The user requested permission before changing any of those files. This Phase 1 deliverable changes none of them.
+```json
+{ "type": "NEW_ORDER", "eventId": "recipient-event-uuid", "orderId": "order-uuid" }
+```
 
-**Frontend coordination:** Confirm these proposed paths, envelope, payload IDs, channel IDs, and inbox item shape with the driver app developer before implementing its client. No frontend file is changed in Phase 1.
+```json
+{ "type": "ORDER_CANCELLED", "eventId": "outbox-event-uuid", "notificationId": "inbox-item-uuid", "orderId": "order-uuid", "deliveryId": "delivery-uuid" }
+```
+
+`NEW_ORDER` uses Android high priority and a TTL of at most 120 seconds, further shortened by the order's eligibility window. Updates use normal priority and a one-hour TTL. The Android notification channel IDs must be exactly `new_orders` and `updates`.
+
+On receipt or tap, treat `type` and IDs as hints. For `NEW_ORDER`, fetch the current available orders and open the matching order if it still exists; accept through the existing order API. For persistent updates, refresh the inbox and current order state, then mark the item read when the user opens it. Do not navigate to a URL supplied by a notification. Configure foreground presentation and notification-tap listeners in the app.
+
+## 6. Errors and delivery meaning
+
+- Protected routes return `401` for a missing, invalid, or stale driver JWT and `403` for blocked accounts. The auth middleware uses `{ "success": false, "code": "...", "message": "..." }`.
+- Validation and service errors use `{ "success": false, "error": { "code": "...", "message": "..." }, "timestamp": "..." }`. Normalize with `body.error?.code ?? body.code`.
+- Invalid inbox limit, cursor, read selection, or FCM token returns 400. Rate limits return 429 with `Retry-After`; Redis outage can return 503. A network failure has no HTTP response and is separate from these statuses.
+- `SENT` means Firebase accepted the message; it does not prove the phone displayed it. A transient FCM failure is retried; an invalid token is cleared conditionally. When `PUSH_ENABLED=false`, attempts become `SUPPRESSED` and **will not be replayed later**. Persistent inbox items remain available.
+
+## 7. Current local diagnosis and remaining work
+
+At the 12 December 2026 check: API `/health` returned 200 on port 3000; driver auth routes responded over the computer's Wi-Fi IP; one `NEW_ORDER` outbox event was `PENDING`; the notification queue reported **zero workers**; the inbox and alert tables had zero rows; and `PUSH_ENABLED` was false. That pending event cannot produce a visible push in this state. `NEW_ORDER` also never appears in the inbox by design.
+
+To test real push: install an Android development build with the app's `google-services.json`, register its native FCM token, make the driver `ACTIVE` and online with a kitchen mapping and fewer than three active deliveries, set `PUSH_ENABLED=true`, start `npm run worker`, then confirm a **fresh** order. Check Bull Board and the outbox/alert status if delivery fails. A real device send has not yet been verified.
+
+If the phone says it cannot reach the API, first open `http://<computer-wifi-ip>:3000/health` in the phone browser. If it fails, check same Wi-Fi and Windows firewall; if it succeeds, check the app's exact API base URL and port. Expo's tunnel serves the development app but does not automatically tunnel this backend API. See [Expo network troubleshooting](https://docs.expo.dev/troubleshooting/development-server-connection/).

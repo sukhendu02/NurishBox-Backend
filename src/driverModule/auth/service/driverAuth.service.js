@@ -1,11 +1,10 @@
-import { literal, Op } from "sequelize";
+import { Op } from "sequelize";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, TooManyRequestsError, UnauthorizedError } from "../../../middleware/ErrorHandler.js";
 import Driver from "../../../models/driver.js";
 import DriverOtp from "../../../models/driverOtp.js";
 import { generateOtp } from "../../../utils/generateOtp.js";
 import dotenv from "dotenv";
 dotenv.config();
-import crypto from 'crypto'
 import bcrypt from 'bcrypt';
 import { sequelize } from "../../../Config/database.js";
 import jwt from 'jsonwebtoken'
@@ -14,6 +13,7 @@ import DriverDocument from '../../../models/driverDocument.js'
 import DriverKitchen from '../../../models/driverKitchen.js'
 import Kitchen from '../../../models/kitchen.js'
 import { ACTIVE_DELIVERY_STATES } from "../../../constant/orderStatus.js";
+import { bindFcmToken, retryFcmTransfer, validateFcmToken } from './driverFcmToken.service.js'
 const OTP_EXPIRY_MIN = 5
 const MAX_ATTEMPTS = 5
 const MAX_SENDS_PER_10_MIN = 10
@@ -98,7 +98,7 @@ export const sendOtptoDriverService= async(mobile)=>{
             otpHash: await bcrypt.hash(otp, 10),
             expiresAt: new Date(Date.now() + OTP_EXPIRY_MIN * 60 * 1000),
           })
-          console.log(otp);
+          if (process.env.NODE_ENV === 'development') console.log(`Development driver OTP: ${otp}`);
       }
 
     return {
@@ -111,12 +111,11 @@ export const verifyDriverOtpService= async({ mobile, otp, deviceId, fcmToken })=
         throw BadRequestError("OTP and deviceId are required");
     }
 
-    console.log(mobile,otp)
+    const tokenForDevice = validateFcmToken(fcmToken ?? null)
     const rec = await DriverOtp.findOne({
         where: { mobile, usedAt: null, expiresAt: { [Op.gt]: new Date() } },
         order: [['createdAt', 'DESC']],
     })
-    console.log(rec)
     if(!rec){
         throw NotFoundError("Invalid or expired OTP");
     }
@@ -130,40 +129,41 @@ export const verifyDriverOtpService= async({ mobile, otp, deviceId, fcmToken })=
         throw UnauthorizedError("Invalid OTP");
     }
     const driver = await Driver.findOne({ where: { mobile } })
-    if (!driver || BLOCKED.includes(driver.status)){
-        throw UnauthorizedError( "Account is not allowed to login");
-    }
+    if (!driver || BLOCKED.includes(driver.status)) throw UnauthorizedError('Account is not allowed to login')
 
-    await sequelize.transaction(async (t) => {
+    const signedInDriver = await retryFcmTransfer(() => sequelize.transaction(async (t) => {
+        const lockedDriver = await Driver.findByPk(driver.id, { transaction: t, lock: t.LOCK.UPDATE })
+        if (!lockedDriver || BLOCKED.includes(lockedDriver.status)) throw UnauthorizedError('Account is not allowed to login')
         await rec.update({ usedAt: new Date() }, { transaction: t })
         // Bumping session_version invalidates the token on any other device (single-device login).
-        await driver.update(
+        const nextVersion = lockedDriver.sessionVersion + 1
+        await bindFcmToken(lockedDriver, tokenForDevice, nextVersion, t,
           {
             currentDeviceId: deviceId || null,
-            fcmToken: fcmToken || null,
-            sessionVersion: literal('session_version + 1'),
+            sessionVersion: nextVersion,
             isOnline: false,
             lastSeenAt: new Date(),
-          },
-          { transaction: t }
+          }
         )
-      })
-      await driver.reload()
-console.log("login success")
+        return lockedDriver
+      }))
+    const publicDriver = signedInDriver.toJSON?.() ?? { ...signedInDriver }
+    delete publicDriver.fcmToken
+    delete publicDriver.fcmSessionVersion
+    delete publicDriver.fcmTokenUpdatedAt
     return {
         message: "OTP verified successfully",
-        token: jwt.sign({ sub: driver.id,sv: driver.sessionVersion }, process.env.DRIVER_JWT_SECRET, 
+        token: jwt.sign({ sub: signedInDriver.id,sv: signedInDriver.sessionVersion }, process.env.DRIVER_JWT_SECRET,
             {
                 expiresIn:'30d'
             }
         ),
         // refreshToken: jwt.sign({ userId: driver.id }, process.env.DRIVER_JWT_SECRET, { expiresIn: '7d' }),
         deviceId: deviceId,
-        fcmToken: fcmToken,
         expiresAt: rec.expiresAt,
         attempts: rec.attempts,
         success: true,
-        driver: driver,
+        driver: publicDriver,
     }
 
 }
@@ -210,11 +210,12 @@ export const toggleDriverStatusServer = async(driverId,isOnline)=>{
 
 
 // DRIVER LOGOUT 
-export const logoutDriverService = async (driverId) => {
+export const logoutDriverService = async (driverId, expectedVersion) => {
     return sequelize.transaction(async (t) => {
       // Same row lock as accept / go-offline, so nothing can slip in between the check and the update
       const driver = await Driver.findByPk(driverId, { transaction: t, lock: t.LOCK.UPDATE })
       if (!driver) throw NotFoundError('Driver ')
+      if (driver.sessionVersion !== expectedVersion) throw UnauthorizedError('Session expired')
    
       const active = await Delivery.count({
         where: { driverId, status: { [Op.in]: ACTIVE_DELIVERY_STATES } },
@@ -226,8 +227,10 @@ export const logoutDriverService = async (driverId) => {
         {
           currentDeviceId: null,
           fcmToken: null,
+          fcmSessionVersion: null,
+          fcmTokenUpdatedAt: null,
           isOnline: false,
-          sessionVersion: literal('session_version + 1'),
+          sessionVersion: driver.sessionVersion + 1,
           lastSeenAt: new Date(),
         },
         { transaction: t }

@@ -12,6 +12,9 @@ const { default: KitchenInventory } = await import('../../../src/models/kitchenI
 const { default: Product } = await import('../../../src/models/product.js')
 const { default: Order } = await import('../../../src/models/order.js')
 const { default: OrderItem } = await import('../../../src/models/orderItem.js')
+const { default: Delivery } = await import('../../../src/models/delivery.js')
+const { default: NotificationOutbox } = await import('../../../src/models/notificationOutbox.js')
+const { sequelize } = await import('../../../src/Config/database.js')
 const auth = await import('../../../src/kitchenModule/kitchenAuth/controller/auth.controller.js')
 const catalog = await import('../../../src/kitchenModule/kitchenCatalog/controller/catalog.controller.js')
 const orders = await import('../../../src/kitchenModule/kitchenOrders/controller/order.controller.js')
@@ -139,6 +142,8 @@ test('kitchen status and detail controllers return owned orders', async t => {
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
   t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
+  t.mock.method(sequelize, 'transaction', async callback => callback({ marker: 'transaction' }))
+  t.mock.method(NotificationOutbox, 'create', async () => ({ id: 'event-1' }))
   const detail = response()
   await orders.getKitchenOrderDetail(request({ params: { id: 'order-1' } }), detail)
   assert.equal(detail.body.order.id, 'order-1')
@@ -148,10 +153,12 @@ test('kitchen status and detail controllers return owned orders', async t => {
 })
 
 test('kitchen cancellation controller returns the updated order', async t => {
+  t.mock.method(sequelize, 'transaction', async callback => callback({ LOCK: { UPDATE: 'UPDATE' } }))
   const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PLACED',
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
   t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
+  t.mock.method(Delivery, 'findOne', async () => null)
   const res = response()
   await orders.cancelKitchenOrder(request({ params: { id: 'order-1' }, body: { cancelReason: 'OUT_OF_STOCK' } }), res)
   assert.equal(res.body.order.status, 'CANCELLED')

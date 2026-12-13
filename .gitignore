@@ -119,6 +119,7 @@ dist
 
 # Firebase cache directory
 .firebase/
+*firebase-adminsdk*.json
 
 # TernJS port file
 .tern-port

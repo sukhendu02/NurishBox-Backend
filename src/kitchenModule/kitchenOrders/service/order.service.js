@@ -7,6 +7,10 @@ import { cast, col, literal, Op, where as sequelizeWhere } from "sequelize"
 import { attachSelectedPayment, selectOrderPayment } from '../../../utils/selectOrderPayment.js'
 import { User } from "../../../modules/auth/Models/user.js"
 import Address from "../../../models/address.js"
+import { sequelize } from '../../../Config/database.js'
+import { recordNotificationEvent } from '../../../driverModule/notification/outbox/notificationOutbox.service.js'
+import Delivery from '../../../models/delivery.js'
+import { closeCancelledDelivery } from '../../../driverModule/notification/outbox/closeCancelledDelivery.service.js'
 
 export const getKitchenOrdersService = async (kitchenId, { status, page = 1, limit = 20 }) => {
  
@@ -144,13 +148,28 @@ export const updateKitchenOrderStatusService = async (kitchenId, orderId, reques
         )
     }
  
-    const [updated] = await Order.update({
-        status: requestedStatus,
-        [TIMESTAMP_FIELD[requestedStatus]]: new Date(),
-    }, {
-        where: { id: order.id, kitchenId, status: order.status },
-    })
-    if (!updated) throw new AppError('Order status changed; refresh the order', 409, 'ORDER_STATUS_CHANGED')
+    const updateStatus = async (transaction) => {
+        const changedAt = new Date()
+        const [updated] = await Order.update({
+            status: requestedStatus,
+            [TIMESTAMP_FIELD[requestedStatus]]: changedAt,
+        }, {
+            where: { id: order.id, kitchenId, status: order.status },
+            ...(transaction ? { transaction } : {}),
+        })
+        if (!updated) throw new AppError('Order status changed; refresh the order', 409, 'ORDER_STATUS_CHANGED')
+
+        if (requestedStatus === 'CONFIRMED') {
+            await recordNotificationEvent({
+                eventType: 'NEW_ORDER',
+                payload: { orderId: order.id, kitchenId },
+                dedupeKey: `new-order:${order.id}`,
+            }, { transaction })
+        }
+    }
+    // Confirmation and its notification event must commit or roll back together.
+    if (requestedStatus === 'CONFIRMED') await sequelize.transaction(updateStatus)
+    else await updateStatus()
  
     return {
         id: order.id,
@@ -176,41 +195,41 @@ export const cancelKitchenOrderService = async (kitchenId, orderId, reason) => {
     if (!REASON_LABELS[reason]) {
         throw BadRequestError('A valid cancellation reason is required')
     }
- 
-    const order = await Order.findByPk(orderId, {
-        attributes: ['id', 'orderNumber', 'status', 'kitchenId'],
+
+    return sequelize.transaction(async transaction => {
+        // Serialize with driver acceptance and customer cancellation.
+        const order = await Order.findByPk(orderId, {
+            attributes: ['id', 'orderNumber', 'status', 'kitchenId'],
+            transaction, lock: transaction.LOCK.UPDATE,
+        })
+        if (!order) throw NotFoundError('Order ')
+        assertKitchenOwnership(order.kitchenId, kitchenId)
+        if (!CANCELLABLE_STATUSES.includes(order.status)) {
+            throw BadRequestError(
+                `Cannot cancel an order in ${order.status} status. Cancellation is only allowed before the order is out for delivery.`
+            )
+        }
+
+        const delivery = await Delivery.findOne({
+            where: { orderId: order.id }, transaction, lock: transaction.LOCK.UPDATE,
+        })
+        if (delivery && !['AVAILABLE', 'ASSIGNED', 'CANCELLED'].includes(delivery.status)) {
+            throw new AppError('This order has already been picked up', 409, 'ORDER_ALREADY_PICKED_UP')
+        }
+
+        const [updated] = await Order.update({
+            status: 'CANCELLED', cancelledAt: new Date(),
+            cancellationReason: reason, cancelledBy: 'KITCHEN',
+        }, {
+            where: { id: order.id, kitchenId, status: order.status }, transaction,
+        })
+        if (!updated) throw new AppError('Order status changed; refresh the order', 409, 'ORDER_STATUS_CHANGED')
+
+        await closeCancelledDelivery({ order, delivery, reason: 'Order cancelled by kitchen',
+            note: 'Kitchen cancelled the order', transaction })
+        return { id: order.id, orderNumber: order.orderNumber,
+            status: 'CANCELLED', cancellationReason: reason }
     })
- 
-    if (!order) {
-        throw NotFoundError('Order ')
-    }
- 
-    assertKitchenOwnership(order.kitchenId, kitchenId)
- 
-    if (!CANCELLABLE_STATUSES.includes(order.status)) {
-        throw BadRequestError(
-            `Cannot cancel an order in ${order.status} status. Cancellation is only allowed before the order is out for delivery.`
-        )
-    }
- 
-    const cancellationReason = reason
- 
-    const [updated] = await Order.update({
-        status: 'CANCELLED',
-        cancelledAt: new Date(),
-        cancellationReason,
-        cancelledBy: 'KITCHEN',
-    }, {
-        where: { id: order.id, kitchenId, status: order.status },
-    })
-    if (!updated) throw new AppError('Order status changed; refresh the order', 409, 'ORDER_STATUS_CHANGED')
- 
-    return {
-        id: order.id,
-        orderNumber: order.orderNumber,
-        status: 'CANCELLED',
-        cancellationReason,
-    }
 }
 
 

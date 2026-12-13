@@ -12,6 +12,7 @@ const { default: Driver } = await import('../../../src/models/driver.js')
 const { default: DriverOtp } = await import('../../../src/models/driverOtp.js')
 const { default: Delivery } = await import('../../../src/models/delivery.js')
 const service = await import('../../../src/driverModule/auth/service/driverAuth.service.js')
+const fcmService = await import('../../../src/driverModule/auth/service/driverFcmToken.service.js')
 const controller = await import('../../../src/driverModule/auth/controller/driverAuth.controller.js')
 const { default: router } = await import('../../../src/driverModule/auth/route/driverauth.route.js')
 
@@ -20,7 +21,7 @@ const response = () => ({ statusCode: 200, body: null, status(code) { this.statu
 test('driver auth routes protect profile, status, and logout', () => {
   for (const [method, path, layers] of [
     ['post', '/send-otp', 1], ['post', '/verify-otp', 1], ['post', '/logout', 2],
-    ['get', '/profile', 2], ['patch', '/me/status', 2],
+    ['get', '/profile', 2], ['patch', '/me/status', 2], ['patch', '/me/fcm-token', 2],
   ]) {
     const route = router.stack.find(layer => layer.route?.path === path && layer.route.methods[method])?.route
     assert.ok(route)
@@ -93,14 +94,23 @@ test('valid OTP consumes the code and signs the new driver session', async t => 
   const hash = await bcrypt.hash('123456', 4)
   const otpUpdate = t.mock.fn(async () => {})
   t.mock.method(DriverOtp, 'findOne', async () => ({ id: 'otp-1', otpHash: hash, attempts: 0, expiresAt: new Date(Date.now() + 300000), update: otpUpdate }))
+  const driver = { id: 'driver-1', status: 'ACTIVE', sessionVersion: 3, fcmToken: null }
   const driverUpdate = t.mock.fn(async values => {
     assert.equal(values.currentDeviceId, 'device-1')
     assert.equal(values.isOnline, false)
+    Object.assign(driver, values)
   })
-  t.mock.method(Driver, 'findOne', async () => ({ id: 'driver-1', status: 'ACTIVE', sessionVersion: 3, update: driverUpdate, reload: async () => {} }))
-  t.mock.method(sequelize, 'transaction', async callback => callback({ id: 'tx-1' }))
-  const result = await service.verifyDriverOtpService({ mobile: '9876543210', otp: '123456', deviceId: 'device-1' })
+  driver.update = driverUpdate
+  t.mock.method(Driver, 'findOne', async () => driver)
+  t.mock.method(Driver, 'findByPk', async () => driver)
+  t.mock.method(Driver, 'update', async () => [0])
+  t.mock.method(sequelize, 'transaction', async callback => callback({ id: 'tx-1', LOCK: { UPDATE: 'UPDATE' } }))
+  const result = await service.verifyDriverOtpService({ mobile: '9876543210', otp: '123456', deviceId: 'device-1', fcmToken: 'device-token' })
   assert.equal(jwt.verify(result.token, process.env.DRIVER_JWT_SECRET).sub, 'driver-1')
+  assert.equal(jwt.verify(result.token, process.env.DRIVER_JWT_SECRET).sv, 4)
+  assert.equal(driver.fcmSessionVersion, 4)
+  assert.equal(result.fcmToken, undefined)
+  assert.equal(result.driver.fcmToken, undefined)
   assert.equal(otpUpdate.mock.callCount(), 1)
   assert.equal(driverUpdate.mock.callCount(), 1)
 })
@@ -124,10 +134,42 @@ test('logout clears device data and invalidates the session version', async t =>
   const update = t.mock.fn(async values => {
     assert.equal(values.currentDeviceId, null)
     assert.equal(values.fcmToken, null)
+    assert.equal(values.fcmSessionVersion, null)
     assert.equal(values.isOnline, false)
   })
-  t.mock.method(Driver, 'findByPk', async () => ({ id: 'driver-1', update }))
+  t.mock.method(Driver, 'findByPk', async () => ({ id: 'driver-1', sessionVersion: 4, update }))
   t.mock.method(Delivery, 'count', async () => 0)
-  assert.match((await service.logoutDriverService('driver-1')).message, /Logged out/)
+  assert.match((await service.logoutDriverService('driver-1', 4)).message, /Logged out/)
   assert.equal(update.mock.callCount(), 1)
+})
+
+test('FCM token update binds to the current session and transfers ownership', async t => {
+  const driver = { id: 'driver-1', status: 'ACTIVE', sessionVersion: 4,
+    async update(values) { Object.assign(this, values) } }
+  t.mock.method(sequelize, 'transaction', async callback => callback({ LOCK: { UPDATE: 'UPDATE' } }))
+  t.mock.method(Driver, 'findByPk', async () => driver)
+  const transfer = t.mock.method(Driver, 'update', async () => [1])
+  assert.deepEqual(await fcmService.updateDriverFcmTokenService('driver-1', 4, { token: 'device-token' }), { success: true })
+  assert.equal(driver.fcmToken, 'device-token')
+  assert.equal(driver.fcmSessionVersion, 4)
+  assert.equal(transfer.mock.callCount(), 1)
+  assert.deepEqual(await fcmService.updateDriverFcmTokenService('driver-1', 4, { token: null }), { success: true })
+  assert.equal(driver.fcmToken, null)
+  assert.equal(driver.fcmSessionVersion, null)
+})
+
+test('FCM token update rejects a stale session after logout or replacement login', async t => {
+  t.mock.method(sequelize, 'transaction', async callback => callback({ LOCK: { UPDATE: 'UPDATE' } }))
+  t.mock.method(Driver, 'findByPk', async () => ({ id: 'driver-1', status: 'ACTIVE', sessionVersion: 5 }))
+  const transfer = t.mock.method(Driver, 'update', async () => { throw new Error('unexpected write') })
+  await assert.rejects(fcmService.updateDriverFcmTokenService('driver-1', 4, { token: 'old-token' }), { statusCode: 401 })
+  assert.equal(transfer.mock.callCount(), 0)
+  await assert.rejects(fcmService.updateDriverFcmTokenService('driver-1', 5, { token: ' ' }), { statusCode: 400 })
+})
+
+test('only a token bound to the active driver session can be used for push', () => {
+  const driver = { fcmToken: 'device-token', fcmSessionVersion: 4, sessionVersion: 4 }
+  assert.equal(fcmService.getCurrentFcmToken(driver), 'device-token')
+  driver.sessionVersion = 5
+  assert.equal(fcmService.getCurrentFcmToken(driver), null)
 })

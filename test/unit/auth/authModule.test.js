@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import bcrypt from 'bcrypt'
 
 process.env.DATABASE_URL ||= 'postgres://test:test@localhost:5432/nurishbox_test'
+process.env.NODE_ENV = 'development'
 process.env.JWT_ACCESS_SECRET = 'auth-module-test-secret'
 process.env.OTP_RESEND_INTERVAL = '60'
 process.env.OTP_EXPIRATION_TIME_IN_MINS = '3'
@@ -34,18 +35,33 @@ test('OTP request validates phone and enforces resend interval', async (t) => {
 })
 
 test('OTP request stores a hash and expiry for a valid phone', async (t) => {
-  t.mock.method(console, 'log', () => {})
+  const log = t.mock.method(console, 'log', () => {})
   t.mock.method(OTP, 'findOne', async () => null)
   const destroy = t.mock.method(OTP, 'destroy', async () => 0)
-  const create = t.mock.method(OTP, 'create', async (data) => data)
-  const result = await auth.otpService('9876543210')
+  const create = t.mock.method(OTP, 'create', async (data) => ({ id: 'otp-1', ...data }))
+  const queued = []
+  const result = await auth.otpService('9876543210', async (record, code) => queued.push({ record, code }))
   assert.match(result.otp, /^\d{6}$/)
-  assert.equal(result.message, 'OTP sent successfully')
-  assert.deepEqual(destroy.mock.calls[0].arguments[0].where, { phone: '9876543210' })
+  assert.equal(result.message, 'OTP delivery queued')
+  assert.equal(queued[0].record.id, 'otp-1')
+  assert.equal(queued[0].code, result.otp)
+  assert.equal(destroy.mock.callCount(), 1)
   assert.equal(create.mock.calls[0].arguments[0].phone, '9876543210')
   assert.notEqual(create.mock.calls[0].arguments[0].otp, result.otp)
   assert.ok(await bcrypt.compare(result.otp, create.mock.calls[0].arguments[0].otp))
   assert.ok(create.mock.calls[0].arguments[0].expires_at > new Date())
+  assert.equal(log.mock.calls[0].arguments[0], `Development OTP for ****3210: ${result.otp}`)
+})
+
+test('OTP request removes the new code and reports an error when queueing fails', async (t) => {
+  t.mock.method(OTP, 'findOne', async () => null)
+  t.mock.method(OTP, 'create', async data => ({ id: 'otp-2', ...data }))
+  const destroy = t.mock.method(OTP, 'destroy', async () => 1)
+  await assert.rejects(
+    auth.otpService('9876543210', async () => { throw new Error('Redis unavailable') }),
+    { code: 'SERVICE_UNAVAILABLE' },
+  )
+  assert.deepEqual(destroy.mock.calls[0].arguments[0].where, { id: 'otp-2' })
 })
 
 test('OTP verification rejects missing, used, blocked, and expired codes', async (t) => {
