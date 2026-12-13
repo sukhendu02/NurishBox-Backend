@@ -1,7 +1,9 @@
 
 import bcrypt from "bcrypt";
+import { Op } from 'sequelize';
 import {OTP} from "../Models/otp.js";
-import {BadRequestError, ConflictError, NotFoundError, UnauthorizedError} from "../../../middleware/ErrorHandler.js";
+import {BadRequestError, ConflictError, NotFoundError, UnauthorizedError, ServiceUnavailableError} from "../../../middleware/ErrorHandler.js";
+import { queueOtpDelivery } from '../jobs/otpDelivery.job.js';
 import e from "express";
 import {User} from "../Models/user.js"
 import { generateAccessToken,generateRefreshToken,generateTempToken, rotateRefreshToken } from "../../../utils/token.js";
@@ -9,7 +11,7 @@ import RefreshToken from "../Models/refreshTokenModel.js";
 import { mergerCartService } from "../../cart/service/cartService.js";
 
 // GENRATE OTP SERVICE
-export const otpService = async(phone)=>{
+export const otpService = async(phone, enqueue = queueOtpDelivery)=>{
     // 
     // console.log("Received phone number for OTP:", phone);
     if(!phone){
@@ -43,21 +45,40 @@ export const otpService = async(phone)=>{
    
     const otp_hashed = await bcrypt.hash(otp,10);
     // throw NotFoundError("User with this phone number does not exist");
-    console.log(`OTP for ${phone}: ${otp} (Hashed: ${otp_hashed})`); // For testing, log the OTP
-    
-    // Save OTP to DB
-    await OTP.destroy({where:{phone}}); // Delete existing OTP for this phone number
-
+    // Keep the previous OTP until the new delivery has been queued.
     const newOTP =await OTP.create({
         phone,
         otp: otp_hashed,
         expires_at: new Date(Date.now() + parseInt(process.env.OTP_EXPIRATION_TIME_IN_MINS) * 60 * 1000) // OTP expires in 3 minutes
     });
 
-    // sent OTP to user via SMS (mocked here)
-    // In production, integrate with an SMS service like Twilio to send the OTP to the user's phone number
+    // Queue delivery only after the OTP exists. Undo the new record if Redis is unavailable.
+    try {
+        await enqueue(newOTP, otp);
+    } catch (error) {
+        try {
+            await OTP.destroy({ where: { id: newOTP.id } });
+        } catch (cleanupError) {
+            console.error('Failed to remove unqueued OTP:', cleanupError.code ?? cleanupError.name);
+        }
+        throw ServiceUnavailableError();
+    }
 
-    return {message: "OTP sent successfully",otp:otp}; // In production, do NOT return the OTP in the response
+    // A successful replacement makes older codes invalid without deleting the new one.
+    try {
+        await OTP.destroy({ where: { phone, id: { [Op.ne]: newOTP.id } } });
+    } catch (cleanupError) {
+        console.error('Failed to remove older OTP records:', cleanupError.code ?? cleanupError.name);
+    }
+
+    if (process.env.NODE_ENV === 'development') {
+        console.log(`Development OTP for ****${phone.slice(-4)}: ${otp}`);
+    }
+
+    return {
+        message: "OTP delivery queued",
+        ...(process.env.NODE_ENV === 'development' && { otp }), // Development testing only.
+    };
   
 }
 

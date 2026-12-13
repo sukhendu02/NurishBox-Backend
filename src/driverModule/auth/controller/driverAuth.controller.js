@@ -1,6 +1,7 @@
 import { BadRequestError } from "../../../middleware/ErrorHandler.js";
 
 import { sendOtptoDriverService, verifyDriverOtpService, toggleDriverStatusServer, logoutDriverService, getDriverProfileService } from "../service/driverAuth.service.js";
+import { updateDriverFcmTokenService } from '../service/driverFcmToken.service.js'
 
 
 export const sendOtptoDriver = async (req, res) => {
@@ -12,7 +13,6 @@ export const sendOtptoDriver = async (req, res) => {
     if (!/^[6-9]\d{9}$/.test(mobile)) {
         throw BadRequestError("Invalid mobile no.");
     }
-    console.log(mobile);
 
 
     const result = await sendOtptoDriverService(mobile);
@@ -29,13 +29,17 @@ export const sendOtptoDriver = async (req, res) => {
 export const verifyDriverOtp = async (req, res) => {
 
     const result = await verifyDriverOtpService(req.body);
-    console.log(result)
     res.status(200).json({
         success: true,
         message: "Login success",
         result
     })
 
+}
+
+export const updateDriverFcmToken = async (req, res) => {
+    await updateDriverFcmTokenService(req.driver.id, req.driver.sessionVersion, req.body)
+    res.status(200).json({ success: true })
 }
 
 export const getDriverProfile = async (req, res) => {
@@ -56,7 +60,7 @@ export const toggleStatus = async (req, res) => {
 // POST /logout
 export const driverLogout = async (req, res) => {
 
-    const result = await logoutDriverService(req.driver.id)
+    const result = await logoutDriverService(req.driver.id, req.driver.sessionVersion)
     res.status(200).json({ success: true, ...result })
 
 }

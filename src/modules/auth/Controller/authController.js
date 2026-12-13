@@ -19,7 +19,7 @@ export const sendOTP = async(req,res)=>{
   const result = await otpService(phone);
     res.status(200).json({
     success: true,
-    message: "OTP sent successfully",
+    message: "OTP delivery queued",
     data:    result,
   });
 }

@@ -7,7 +7,7 @@ import Payment from '../../../models/payment.js'
 import Refund from '../../../models/refund.js'
 import CouponRedemption from '../../../models/couponRedemption.js'
 import Delivery from '../../../models/delivery.js'
-import DeliveryStatusLog from '../../../models/deliveryStatusLog.js'
+import { closeCancelledDelivery } from '../../../driverModule/notification/outbox/closeCancelledDelivery.service.js'
 import { processRefundIntent } from '../../payment/Service/paymentRecovery.js'
 
 export const cancelOrderService = async (userId, orderId) => {
@@ -77,14 +77,8 @@ export const cancelOrderService = async (userId, orderId) => {
       where: { orderId: order.id, status: 'ACTIVE' }, transaction,
     })
 
-    if (delivery && delivery.status !== 'CANCELLED') {
-      const fromStatus = delivery.status
-      await delivery.update({ status: 'CANCELLED', cancelReason: 'Order cancelled by customer',
-        version: delivery.version + 1 }, { transaction })
-      await DeliveryStatusLog.create({ deliveryId: delivery.id, fromStatus,
-        toStatus: 'CANCELLED', actorType: 'SYSTEM', note: 'Customer cancelled the order' },
-      { transaction })
-    }
+    await closeCancelledDelivery({ order, delivery, reason: 'Order cancelled by customer',
+      note: 'Customer cancelled the order', transaction })
 
     return { orderId: order.id, status: 'CANCELLED', cancelledAt: now,
       alreadyCancelled: false, refundIds }
