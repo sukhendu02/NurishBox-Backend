@@ -27,6 +27,7 @@ import kitchenCatalog from "./src/kitchenModule/kitchenCatalog/route/catalog.rou
 import kitchenOrder from "./src/kitchenModule/kitchenOrders/route/order.route.js"
 import kitchenSettings from "./src/kitchenModule/kitchenSettings/route/setting.route.js"
 import kitchenReports from "./src/kitchenModule/kitchenReport/route/report.route.js"
+import kitchenNotifications from './src/modules/notifications/routes/notificationInbox.routes.js'
 
 
 // DRIVER IMPORTS
@@ -115,6 +116,7 @@ app.use("/api/v1/kitchen/orders", kitchenOrder);
 app.use("/api/v1/kitchen/settings", kitchenSettings);
 
 app.use("/api/v1/kitchen/reports", kitchenReports);
+app.use('/api/v1/kitchen/notifications', kitchenNotifications);
 
 
 

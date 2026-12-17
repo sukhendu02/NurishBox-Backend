@@ -23,13 +23,13 @@ function logRateLimitEvent(logger, level, event, req, policy, extra = {}) {
 
 // The injected consume function lets focused tests verify HTTP behavior
 // without starting a Redis server.
-export function createRateLimitMiddleware(consume = consumeRateLimit, logger = console) {
+export function createRateLimitMiddleware(consume = consumeRateLimit, logger = console, selectPolicies = getRateLimitPolicies) {
   return async (req, res, next) => {
     let activePolicy
     try {
       // Each counter update is atomic in Redis. Route rules run before the
       // default IP rule so a blocked request stops at its first failed rule.
-      for (const policy of getRateLimitPolicies(req)) {
+      for (const policy of selectPolicies(req)) {
         activePolicy = policy
         const key = getRateLimitKey(req, policy)
         if (!key) {

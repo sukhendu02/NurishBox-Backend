@@ -1,9 +1,11 @@
 
-import { NotFoundError } from "../../../middleware/ErrorHandler.js";
+import { ConflictError, NotFoundError } from "../../../middleware/ErrorHandler.js";
 import { verifyAccessToken } from "../../../utils/token.js";
 import { User } from "../../auth/Models/user.js";
 import { payandplaceOrderService, getOrderDetailsService, trackOrderService, verifyOrderOwnership, isTerminal } from "../Service/orderService.js"
 import { cancelOrderService } from "../Service/cancelOrderService.js";
+import { createInvoiceService } from '../Service/invoiceService.js'
+import { renderInvoicePdf } from '../Service/invoicePdf.service.js'
 
 export const placeOrder = async (req, res) => {
 
@@ -31,6 +33,23 @@ export const getOrderDetails = async (req, res) => {
     success: true,
     data: ord
   })
+}
+
+export const downloadInvoice = async (req, res) => {
+  const order = await verifyOrderOwnership(req.params.orderId, req.user.id)
+  if (!order) throw NotFoundError('Order')
+  if (order.status !== 'DELIVERED') throw ConflictError('Invoice is available after delivery')
+
+  const invoice = await createInvoiceService(order.id)
+  if (invoice.userId !== req.user.id) throw NotFoundError('Invoice')
+  const pdf = await renderInvoicePdf(invoice)
+
+  res.setHeader('Content-Type', 'application/pdf')
+  res.setHeader('Content-Disposition', `attachment; filename="nurishbox-invoice-${invoice.invoiceNumber}.pdf"`)
+  res.setHeader('Cache-Control', 'private, no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Content-Length', String(pdf.length))
+  res.status(200).send(pdf)
 }
 
 // export const trackOrder = async(req,res)=>{

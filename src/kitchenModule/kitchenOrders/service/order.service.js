@@ -10,7 +10,29 @@ import Address from "../../../models/address.js"
 import { sequelize } from '../../../Config/database.js'
 import { recordNotificationEvent } from '../../../driverModule/notification/outbox/notificationOutbox.service.js'
 import Delivery from '../../../models/delivery.js'
+import Driver from '../../../models/driver.js'
 import { closeCancelledDelivery } from '../../../driverModule/notification/outbox/closeCancelledDelivery.service.js'
+
+async function getDriversByOrderId(orderIds) {
+    if (!orderIds.length) return new Map()
+    const deliveries = await Delivery.findAll({
+        where: { orderId: { [Op.in]: orderIds } },
+        attributes: ['orderId', 'driverId'],
+        include: [{
+            model: Driver,
+            as: 'driver',
+            attributes: ['id', 'name', 'mobile', 'vehicleType', 'vehicleNumber'],
+            required: false,
+        }],
+    })
+    return new Map(deliveries.map(delivery => [delivery.orderId, delivery.driver]))
+}
+
+function attachDriver(order, driver) {
+    if (typeof order.setDataValue === 'function') order.setDataValue('driver', driver || null)
+    else order.driver = driver || null
+    return order
+}
 
 export const getKitchenOrdersService = async (kitchenId, { status, page = 1, limit = 20 }) => {
  
@@ -53,9 +75,12 @@ export const getKitchenOrdersService = async (kitchenId, { status, page = 1, lim
         // Oldest first — a kitchen queue should work FIFO so nothing gets missed
         order: [['createdAt', 'ASC']],
     })
+    const driversByOrderId = await getDriversByOrderId(rows.map(row => row.id))
  
     return {
-        orders: rows.map(attachSelectedPayment),
+        orders: rows.map(row => attachDriver(
+            attachSelectedPayment(row), driversByOrderId.get(row.id),
+        )),
         pagination: {
             total: count,
             page: Number(page),
@@ -105,7 +130,8 @@ export const getKitchenOrderDetailService = async (kitchenId, orderId) => {
  
     assertKitchenOwnership(order.kitchenId, kitchenId)
  
-    return attachSelectedPayment(order)
+    const driversByOrderId = await getDriversByOrderId([order.id])
+    return attachDriver(attachSelectedPayment(order), driversByOrderId.get(order.id))
 }
 
 
@@ -439,6 +465,7 @@ export const getAllKitchenOrdersService = async (
             attributes: ['id', 'orderId', 'method', 'status', 'paidAt', 'createdAt'],
         })
         : []
+    const driverByOrderId = await getDriversByOrderId(orderIds)
     const paymentsByOrderId = new Map()
     for (const payment of paymentRows) {
         const list = paymentsByOrderId.get(payment.orderId) || []
@@ -483,6 +510,7 @@ export const getAllKitchenOrdersService = async (
 
         // Delivery address
         address: row.address,
+        driver: driverByOrderId.get(row.id) || null,
 
         // Order timeline
         placedAt: row.placedAt,

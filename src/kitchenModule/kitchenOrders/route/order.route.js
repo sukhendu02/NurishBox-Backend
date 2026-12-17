@@ -2,7 +2,7 @@
 
 import { Router } from "express";
 import { kitchenAuth } from "../../../middleware/kitchenAuth.js";
-import { getKitchenOrders,getKitchenOrderDetail,updateKitchenOrderStatus,cancelKitchenOrder ,getALLKitchenOrders} from "../controller/order.controller.js";
+import { getKitchenOrders,getKitchenOrderDetail,updateKitchenOrderStatus,cancelKitchenOrder ,getALLKitchenOrders, downloadKitchenToken} from "../controller/order.controller.js";
 const router = Router();
 
 
@@ -10,6 +10,8 @@ const router = Router();
 router.get('/',kitchenAuth,getKitchenOrders)
 
 router.get('/all',kitchenAuth,getALLKitchenOrders)
+
+router.get('/:id/token', kitchenAuth, downloadKitchenToken)
 
 
 router.get('/:id', kitchenAuth, getKitchenOrderDetail)
