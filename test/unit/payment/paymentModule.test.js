@@ -16,6 +16,7 @@ const { default: CartItem } = await import('../../../src/models/cartItems.js')
 const { default: OrderItem } = await import('../../../src/models/orderItem.js')
 const { default: Coupon } = await import('../../../src/models/coupon.js')
 const { default: CouponRedemption } = await import('../../../src/models/couponRedemption.js')
+const { default: NotificationOutbox } = await import('../../../src/models/notificationOutbox.js')
 const { razorpay } = await import('../../../src/Config/razorpay.js')
 const service = await import('../../../src/modules/payment/Service/paymentService.js')
 const { confirmCapturedPayment } = await import('../../../src/modules/payment/Service/confirmPayment.js')
@@ -26,7 +27,7 @@ const providerPayment = (status = 'captured') => ({
   id: 'pay-1', order_id: 'rzp-order-1', amount: 19050, currency: 'INR', status,
 })
 const order = (overrides = {}) => ({
-  id: 'order-1', userId: 'user-1', status: 'PENDING', totalAmt: '190.50',
+  id: 'order-1', userId: 'user-1', kitchenId: 'kitchen-1', status: 'PENDING', totalAmt: '190.50',
   subtotal: '180.50', createdAt: new Date(Date.now() - 20_000),
   paymentExpiresAt: new Date(Date.now() + 240_000), couponId: null,
   async update(values) { Object.assign(this, values) }, ...overrides,
@@ -41,8 +42,11 @@ const webhook = (event, entity) => Buffer.from(JSON.stringify({
     ? { refund: { entity } }
     : { payment: { entity } },
 }))
-const mockTransaction = t => t.mock.method(sequelize, 'transaction', async callback =>
-  callback({ LOCK: { UPDATE: 'UPDATE' } }))
+const mockTransaction = t => {
+  t.mock.method(NotificationOutbox, 'create', async () => {})
+  return t.mock.method(sequelize, 'transaction', async callback =>
+    callback({ LOCK: { UPDATE: 'UPDATE' } }))
+}
 
 test('HMAC comparison accepts the exact digest and rejects malformed signatures', () => {
   const body = Buffer.from('{"event":"payment.captured"}')
@@ -92,8 +96,14 @@ test('captured payment claims the placeholder and places once', async t => {
   assert.equal(initial.status, 'PAID')
   assert.equal(initial.razorpayPaymentId, 'pay-1')
   assert.equal(tx.mock.callCount(), 1)
+  assert.deepEqual(NotificationOutbox.create.mock.calls[0].arguments[0], {
+    eventType: 'KITCHEN_ORDER_PLACED',
+    payload: { orderId: 'order-1', kitchenId: 'kitchen-1' },
+    dedupeKey: 'kitchen-order-placed:order-1',
+  })
   const replay = await confirmCapturedPayment({ orderId: 'order-1', providerPayment: providerPayment() })
   assert.equal(replay.outcome, 'ALREADY_PLACED')
+  assert.equal(NotificationOutbox.create.mock.callCount(), 1)
 })
 
 test('a captured payment after expiry creates one durable refund intent', async t => {

@@ -8,6 +8,8 @@ const { default: Coupon } = await import('../../../src/models/coupon.js')
 const { default: CouponRedemption } = await import('../../../src/models/couponRedemption.js')
 const { default: Order } = await import('../../../src/models/order.js')
 const { default: Cart } = await import('../../../src/models/cart.js')
+const { User } = await import('../../../src/modules/auth/Models/user.js')
+const { generateAccessToken } = await import('../../../src/utils/token.js')
 const service = await import('../../../src/modules/coupon/service/couponService.js')
 const controller = await import('../../../src/modules/coupon/controller/couponController.js')
 const { default: router } = await import('../../../src/modules/coupon/route/couponRoutes.js')
@@ -22,13 +24,14 @@ const coupon = (overrides = {}) => ({
 const cartSummary = (overrides = {}) => ({ subtotal: 200, deliveryFee: 30, ...overrides })
 const response = () => ({
   statusCode: 200, body: null,
+  setHeader() {},
   status(code) { this.statusCode = code; return this },
   json(body) { this.body = body; return this },
 })
 
 test('coupon routes protect apply and remove while allowing public listings', () => {
   for (const [method, path, layers] of [
-    ['post', '/', 2], ['post', '/remove', 2], ['get', '/available', 1],
+    ['post', '/', 2], ['post', '/remove', 2], ['get', '/available', 2],
   ]) {
     const route = router.stack.find(layer => layer.route?.path === path && layer.route.methods[method])?.route
     assert.ok(route, `${method.toUpperCase()} ${path} missing`)
@@ -193,7 +196,8 @@ test('available coupons query limits guests to public active coupons', async t =
 
 test('available coupons separate a user’s coupons from public coupons', async t => {
   t.mock.method(Coupon, 'findAll', async query => {
-    assert.deepEqual(query.where[Op.and][2][Op.or], [{ userId: 'user-1' }, { userId: null, scope: 'GLOBAL' }])
+    assert.deepEqual(query.where[Op.and][2][Op.or], [{ userId: 'user-1', scope: 'USER' }, { userId: null, scope: 'GLOBAL' }])
+    assert.ok(query.attributes.includes('title'))
     return [{ id: 'private-1', userId: 'user-1' }, { id: 'public-1', userId: null }]
   })
   assert.deepEqual(await service.getAvailableCouponsService('user-1'), {
@@ -212,4 +216,24 @@ test('available controller supports a guest request', async t => {
   await controller.getAvailableCoupons({}, res)
   assert.equal(res.statusCode, 200)
   assert.deepEqual(res.body.data.availableCoupon, [{ id: 'public-1', userId: null }])
+})
+
+test('available route authenticates supplied access tokens and keeps guest access', async t => {
+  process.env.JWT_ACCESS_SECRET ||= 'coupon-test-access-secret'
+  const route = router.stack.find(layer => layer.route?.path === '/available').route
+  const authenticateIfPresent = route.stack[0].handle
+  const user = { id: 'user-1', role: 'USER' }
+  const find = t.mock.method(User, 'findByPk', async id => {
+    assert.equal(id, user.id)
+    return user
+  })
+  const guest = { headers: {} }
+  await authenticateIfPresent(guest, {}, () => {})
+  assert.equal(guest.user, undefined)
+  assert.equal(find.mock.callCount(), 0)
+
+  const req = { headers: { authorization: `Bearer ${generateAccessToken(user)}` } }
+  await authenticateIfPresent(req, {}, () => {})
+  assert.equal(req.user, user)
+  await assert.rejects(authenticateIfPresent({ headers: { authorization: 'Bearer invalid' } }, {}, () => {}), { statusCode: 401 })
 })

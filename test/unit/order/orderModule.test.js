@@ -14,6 +14,7 @@ const { default: CartItem } = await import('../../../src/models/cartItems.js')
 const { default: Order } = await import('../../../src/models/order.js')
 const { default: OrderItem } = await import('../../../src/models/orderItem.js')
 const { default: Payment } = await import('../../../src/models/payment.js')
+const { default: NotificationOutbox } = await import('../../../src/models/notificationOutbox.js')
 const { default: Kitchen } = await import('../../../src/models/kitchen.js')
 const { default: Coupon } = await import('../../../src/models/coupon.js')
 const { User } = await import('../../../src/modules/auth/Models/user.js')
@@ -67,6 +68,13 @@ test('order routes require authentication for placement and details, with a trac
     assert.ok(route, `${method.toUpperCase()} ${path} missing`)
     assert.equal(route.stack.length, layers)
   }
+})
+
+test('invoice download route authenticates before its user limit and controller', () => {
+  const route = router.stack.find(layer => layer.route?.path === '/:orderId/invoice' && layer.route.methods.get)?.route
+  assert.ok(route)
+  assert.equal(route.stack.length, 3)
+  assert.equal(route.stack[0].handle.name, 'authenticate')
 })
 
 test('placement validates method, address, and idempotency key before querying', async t => {
@@ -149,6 +157,14 @@ test('COD placement stores priced order, items, payment, and clears the cart in 
   mockValidCheckout(t)
   const transactionToken = { id: 'transaction-1' }
   const transaction = t.mock.method(sequelize, 'transaction', async callback => callback(transactionToken))
+  const notification = t.mock.method(NotificationOutbox, 'create', async (values, config) => {
+    assert.equal(config.transaction, transactionToken)
+    assert.deepEqual(values, {
+      eventType: 'KITCHEN_ORDER_PLACED',
+      payload: { orderId: 'order-1', kitchenId: 'kitchen-1' },
+      dedupeKey: 'kitchen-order-placed:order-1',
+    })
+  })
   const createOrder = t.mock.method(Order, 'create', async (values, config) => {
     assert.equal(config.transaction, transactionToken)
     assert.equal(values.status, 'PLACED')
@@ -156,7 +172,7 @@ test('COD placement stores priced order, items, payment, and clears the cart in 
     assert.equal(values.totalAmt, 190)
     assert.equal(values.kitchenId, 'kitchen-1')
     assert.equal(values.idempotencyKey, 'request-1')
-    return { id: 'order-1' }
+    return { id: 'order-1', kitchenId: values.kitchenId }
   })
   const createItems = t.mock.method(OrderItem, 'bulkCreate', async (items, config) => {
     assert.equal(config.transaction, transactionToken)
@@ -180,6 +196,7 @@ test('COD placement stores priced order, items, payment, and clears the cart in 
   })
   assert.equal(await service.payandplaceOrderService('a1b2c3d4-user', options()), fullOrder)
   for (const mock of [transaction, createOrder, createItems, createPayment, clear]) assert.equal(mock.mock.callCount(), 1)
+  assert.equal(notification.mock.callCount(), 1)
 })
 
 test('Razorpay placement uses paise and leaves cart items until payment succeeds', async t => {

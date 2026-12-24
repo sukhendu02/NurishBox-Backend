@@ -13,6 +13,7 @@ import userRoute from "./src/modules/user/route/userRoute.js"
 import orderRoute from "./src/modules/order/Routes/orderRoute.js"
 import paymentRoute from "./src/modules/payment/Route/paymentRoute.js"
 import couponRoute from "./src/modules/coupon/route/couponRoutes.js"
+import customerNotifications from './src/modules/notifications/routes/customerNotificationInbox.routes.js'
 import { errorHandler, notFoundHandler } from "./src/middleware/ErrorHandler.js";
 import { sessionMiddleware } from "./src/middleware/sessionMiddleware.js";
 import cookieParser from "cookie-parser";
@@ -27,6 +28,7 @@ import kitchenCatalog from "./src/kitchenModule/kitchenCatalog/route/catalog.rou
 import kitchenOrder from "./src/kitchenModule/kitchenOrders/route/order.route.js"
 import kitchenSettings from "./src/kitchenModule/kitchenSettings/route/setting.route.js"
 import kitchenReports from "./src/kitchenModule/kitchenReport/route/report.route.js"
+import kitchenNotifications from './src/modules/notifications/routes/notificationInbox.routes.js'
 
 
 // DRIVER IMPORTS
@@ -101,6 +103,7 @@ app.use("/api/v1/user", userRoute)
 app.use("/api/v1/order", orderRoute)
 app.use("/api/v1/payment", paymentRoute)
 app.use("/api/v1/coupon", couponRoute)
+app.use('/api/v1/notifications', customerNotifications)
 
 
 
@@ -115,6 +118,7 @@ app.use("/api/v1/kitchen/orders", kitchenOrder);
 app.use("/api/v1/kitchen/settings", kitchenSettings);
 
 app.use("/api/v1/kitchen/reports", kitchenReports);
+app.use('/api/v1/kitchen/notifications', kitchenNotifications);
 
 
 

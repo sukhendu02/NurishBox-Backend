@@ -173,6 +173,7 @@ Order.associate = (models) => {
   Order.belongsTo(models.Address, { foreignKey: 'addressId', as: 'address' })
   Order.belongsTo(models.Coupon, { foreignKey: 'couponId', as: 'coupon' })
   Order.hasMany(models.OrderItem, { foreignKey: 'orderId', as: 'items', onDelete: 'CASCADE' })
+  Order.hasOne(models.Invoice, { foreignKey: 'orderId', as: 'invoice' })
   Order.hasMany(models.Payment, {
     foreignKey: 'orderId',
     as: 'payments',

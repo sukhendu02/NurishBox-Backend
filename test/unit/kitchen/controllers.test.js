@@ -141,12 +141,17 @@ test('kitchen status and detail controllers return owned orders', async t => {
   const row = { id: 'order-1', orderNumber: 'NB-1', kitchenId: 'kitchen-1', status: 'PLACED',
     async update(values) { Object.assign(this, values) } }
   t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Delivery, 'findAll', async query => {
+    assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
+    return []
+  })
   t.mock.method(Order, 'update', async values => { Object.assign(row, values); return [1] })
   t.mock.method(sequelize, 'transaction', async callback => callback({ marker: 'transaction' }))
   t.mock.method(NotificationOutbox, 'create', async () => ({ id: 'event-1' }))
   const detail = response()
   await orders.getKitchenOrderDetail(request({ params: { id: 'order-1' } }), detail)
   assert.equal(detail.body.order.id, 'order-1')
+  assert.equal(detail.body.order.driver, null)
   const status = response()
   await orders.updateKitchenOrderStatus(request({ params: { id: 'order-1' }, body: { status: 'CONFIRMED' } }), status)
   assert.equal(status.body.order.status, 'CONFIRMED')

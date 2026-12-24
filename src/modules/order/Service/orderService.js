@@ -24,6 +24,7 @@ import CouponRedemption from "../../../models/couponRedemption.js";
 import { expirePendingOrder, reconcileOrderPayments, recoverRefundsForOrder, getPaymentSummary } from '../../payment/Service/paymentRecovery.js';
 import { attachSelectedPayment, selectOrderPayment } from '../../../utils/selectOrderPayment.js';
 import { where } from "sequelize";
+import { recordKitchenOrderPlaced } from '../../notifications/service/recordKitchenOrderPlaced.js';
 // import {fetchFullOrder} from "../../payment/Service/paymentService.js"
 
 // export const placeOrderService = async(userId,{addressId=null,specialInstr,idempotencyKey})=>{
@@ -409,6 +410,7 @@ if(couponId){
     })
 
     
+    await recordKitchenOrderPlaced(newOrder, { transaction: t })
     return newOrder;
 
 })

@@ -9,6 +9,7 @@ import CouponRedemption from '../../../models/couponRedemption.js'
 import Cart from '../../../models/cart.js'
 import CartItem from '../../../models/cartItems.js'
 import OrderItem from '../../../models/orderItem.js'
+import { recordKitchenOrderPlaced } from '../../notifications/service/recordKitchenOrderPlaced.js'
 
 async function claimAttempt(order, providerPayment, transaction) {
   let attempt = await Payment.findOne({
@@ -132,6 +133,7 @@ export async function confirmCapturedPayment({ orderId, providerPayment, razorpa
     await attempt.update({ status: 'PAID', paidAt: now, ...(razorpaySignature ? { razorpaySignature } : {}) }, { transaction })
     await order.update({ status: 'PLACED', placedAt: now, paymentRetryLeaseUntil: null }, { transaction })
     await clearMatchingCartItems(order, transaction)
+    await recordKitchenOrderPlaced(order, { transaction })
     return { orderId, outcome: 'PLACED' }
   })
 }

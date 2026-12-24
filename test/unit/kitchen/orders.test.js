@@ -8,6 +8,7 @@ const { default: Order } = await import('../../../src/models/order.js')
 const { default: OrderItem } = await import('../../../src/models/orderItem.js')
 const { default: Payment } = await import('../../../src/models/payment.js')
 const { default: Delivery } = await import('../../../src/models/delivery.js')
+const { default: Driver } = await import('../../../src/models/driver.js')
 const { default: DeliveryStatusLog } = await import('../../../src/models/deliveryStatusLog.js')
 const { default: NotificationOutbox } = await import('../../../src/models/notificationOutbox.js')
 const { sequelize } = await import('../../../src/Config/database.js')
@@ -33,8 +34,16 @@ test('live order list is scoped to kitchen and paginated oldest first', async t 
     assert.deepEqual(query.order, [['createdAt', 'ASC']])
     return { count: 11, rows: [{ id: 'order-1' }] }
   })
+  t.mock.method(Delivery, 'findAll', async query => {
+    assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
+    return [{ orderId: 'order-1', driver: {
+      id: 'driver-1', name: 'Ravi', mobile: '9000000000',
+      vehicleType: 'BIKE', vehicleNumber: 'MP04AB1234',
+    } }]
+  })
   const result = await service.getKitchenOrdersService('kitchen-1', { status: 'PLACED,CONFIRMED', page: 2, limit: 5 })
   assert.equal(result.pagination.totalPages, 3)
+  assert.equal(result.orders[0].driver.name, 'Ravi')
 })
 
 test('kitchen list cannot include unpaid pending orders even when requested', async t => {
@@ -43,12 +52,16 @@ test('kitchen list cannot include unpaid pending orders even when requested', as
     assert.equal(query.where.status[Op.ne], 'PENDING')
     return { count: 0, rows: [] }
   })
+  const deliveryFind = t.mock.method(Delivery, 'findAll', async () => { throw new Error('unexpected delivery query') })
   await service.getKitchenOrdersService('kitchen-1', { status: 'PENDING' })
+  assert.equal(deliveryFind.mock.callCount(), 0)
 })
 
 test('order detail denies a different kitchen', async t => {
   t.mock.method(Order, 'findByPk', async () => ({ id: 'order-1', kitchenId: 'other-kitchen' }))
+  const deliveryFind = t.mock.method(Delivery, 'findAll', async () => { throw new Error('unexpected delivery query') })
   await assert.rejects(service.getKitchenOrderDetailService('kitchen-1', 'order-1'), { statusCode: 403 })
+  assert.equal(deliveryFind.mock.callCount(), 0)
 })
 
 test('order detail returns an owned order and reports a missing one', async t => {
@@ -57,7 +70,12 @@ test('order detail returns an owned order and reports a missing one', async t =>
   find.mock.restore()
   const row = { id: 'order-1', kitchenId: 'kitchen-1' }
   t.mock.method(Order, 'findByPk', async () => row)
+  t.mock.method(Delivery, 'findAll', async query => {
+    assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
+    return [{ orderId: 'order-1', driver: { id: 'driver-1', name: 'Ravi' } }]
+  })
   assert.equal(await service.getKitchenOrderDetailService('kitchen-1', 'order-1'), row)
+  assert.equal(row.driver.name, 'Ravi')
 })
 
 test('status transitions follow the kitchen flow and set a timestamp', async t => {
@@ -240,10 +258,33 @@ test('all-orders search constructs filters and attaches items without breaking p
     assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
     return [{ orderId: 'order-1', method: 'COD', status: 'PENDING' }]
   })
+  t.mock.method(Delivery, 'findAll', async query => {
+    assert.deepEqual(query.where.orderId[Op.in], ['order-1'])
+    assert.equal(query.include[0].model, Driver)
+    assert.equal(query.include[0].as, 'driver')
+    assert.equal(query.include[0].required, false)
+    return [{ orderId: 'order-1', driver: {
+      id: 'driver-1', name: 'Ravi', mobile: '9000000000',
+      vehicleType: 'BIKE', vehicleNumber: 'MP04AB1234',
+    } }]
+  })
   const result = await service.getAllKitchenOrdersService('kitchen-1', { search: 'Asha', page: 2, limit: 5 })
   assert.equal(result.orders[0].itemsSummary, '2x Bowl')
   assert.equal(result.orders[0].payment.method, 'COD')
+  assert.equal(result.orders[0].driver.name, 'Ravi')
+  assert.equal(result.orders[0].driver.mobile, '9000000000')
   assert.equal(result.pagination.totalPages, 2)
+})
+
+test('all-orders returns null driver before assignment', async t => {
+  t.mock.method(Order, 'findAndCountAll', async () => ({
+    count: 1, rows: [{ id: 'order-1', status: 'PREPARING' }],
+  }))
+  t.mock.method(OrderItem, 'findAll', async () => [])
+  t.mock.method(Payment, 'findAll', async () => [])
+  t.mock.method(Delivery, 'findAll', async () => [{ orderId: 'order-1', driver: null }])
+  const result = await service.getAllKitchenOrdersService('kitchen-1', {})
+  assert.equal(result.orders[0].driver, null)
 })
 
 test('all-orders filters status, payment, dates, and sort without loading items for an empty page', async t => {
@@ -257,11 +298,13 @@ test('all-orders filters status, payment, dates, and sort without loading items 
     return { rows: [], count: 0 }
   })
   const itemFind = t.mock.method(OrderItem, 'findAll', async () => { throw new Error('unexpected item query') })
+  const deliveryFind = t.mock.method(Delivery, 'findAll', async () => { throw new Error('unexpected delivery query') })
   const result = await service.getAllKitchenOrdersService('kitchen-1', {
     status: 'PLACED,CONFIRMED', paymentMethod: 'COD', startDate: '2026-01-01', endDate: '2026-01-31', sortBy: 'orderNumber', sortDir: 'desc',
   })
   assert.deepEqual(result.orders, [])
   assert.equal(itemFind.mock.callCount(), 0)
+  assert.equal(deliveryFind.mock.callCount(), 0)
 })
 
 test('all-orders can sort by customer name', async t => {

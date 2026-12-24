@@ -7,6 +7,15 @@ export const defaultRateLimitPolicy = Object.freeze({
   key: 'ip',
 })
 
+// Applied after authentication on the invoice route, when req.user exists.
+export const invoiceDownloadPolicy = Object.freeze({
+  name: 'invoice-download',
+  points: 5,
+  duration: 60,
+  key: 'user',
+  path: '/api/v1/order/:orderId/invoice',
+})
+
 export const rateLimitPolicies = Object.freeze([
   { name: 'customer-otp-send', method: 'POST', path: '/api/v1/auth/send-otp', points: 5, duration: 10 * 60, key: 'ip' },
   { name: 'customer-otp-send-phone', method: 'POST', path: '/api/v1/auth/send-otp', points: 5, duration: 10 * 60, key: 'phone', skipIfMissing: true },
