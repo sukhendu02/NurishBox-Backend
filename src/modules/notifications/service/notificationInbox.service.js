@@ -63,10 +63,14 @@ export function countUnreadNotifications(audience, recipientId) {
 }
 
 // Stable pagination uses the last item's creation time and ID.
-export async function listInboxNotifications(audience, recipientId, { limit: rawLimit, before } = {}) {
+export async function listInboxNotifications(audience, recipientId, { limit: rawLimit, before, unreadOnly } = {}) {
   const limit = parseLimit(rawLimit)
   const cursor = parseCursor(before)
   const where = scope(audience, recipientId)
+  if (unreadOnly !== undefined && !['true', 'false'].includes(unreadOnly)) {
+    throw BadRequestError('unreadOnly must be true or false')
+  }
+  if (unreadOnly === 'true') where.readAt = null
   if (cursor) where[Op.or] = [
     { createdAt: { [Op.lt]: cursor.createdAt } },
     { createdAt: cursor.createdAt, id: { [Op.lt]: cursor.id } },
@@ -91,4 +95,13 @@ export async function markInboxNotificationRead(audience, recipientId, id) {
   const row = await Notification.findOne({ where })
   if (!row) throw NotFoundError('Notification')
   return item(row)
+}
+
+// Only unread, visible notifications belonging to this recipient are updated.
+export async function markAllInboxNotificationsRead(audience, recipientId) {
+  const [updatedCount] = await Notification.update(
+    { readAt: new Date() },
+    { where: { ...scope(audience, recipientId), readAt: null } },
+  )
+  return { updatedCount, unreadCount: await countUnreadNotifications(audience, recipientId) }
 }

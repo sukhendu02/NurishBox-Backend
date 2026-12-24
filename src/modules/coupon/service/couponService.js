@@ -291,7 +291,7 @@ export const getAvailableCouponsService = async (userId = null) => {
 
   // Guests only ever see public coupons
   const ownershipCondition = userId
-    ? { [Op.or]: [{ userId }, { userId: null, scope: "GLOBAL" }] }
+    ? { [Op.or]: [{ userId, scope: "USER" }, { userId: null, scope: "GLOBAL" }] }
     : { userId: null, scope: "GLOBAL" };
 
   const coupons = await Coupon.findAll({
@@ -308,6 +308,7 @@ export const getAvailableCouponsService = async (userId = null) => {
     attributes: [
             "id",
             "code",
+            "title",
             "description",
             "scope",
             "userId",
